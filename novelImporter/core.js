@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.22';
+    const VERSION = '1.6.23';
 
     // ============================================
     // 默认配置
@@ -1153,7 +1153,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         if (!block.closed) return res;
         let cur = null;
         for (const raw of block.content.split('\n')) {
-            const line = raw.replace(/\s+$/, '');
+            const line = stripChangeMarks(raw).replace(/\s+$/, '');
             const m = line.match(/^\s*\[?E(\d+)\]?\s*(替换|改成|后面插入|之后插入|前面插入|之前插入|删除|删掉)\s*[:：]?\s*(.*)$/);
             if (m) {
                 const op = /替换|改成/.test(m[2]) ? 'replace' : /后|之后/.test(m[2]) ? 'after' : /前|之前/.test(m[2]) ? 'before' : 'delete';
@@ -1481,7 +1481,8 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
                 continue;
             }
             const op = m[3] === '++' ? 'para' : m[3] === '+' ? 'after' : 'replace';
-            patches.push({ pid: Number(m[1]), anchor: m[2].trim(), op, text: m[4].trim() });
+            // ⟪⟫ 是改写正文里的改动标记，补丁里写了也不能进正文
+            patches.push({ pid: Number(m[1]), anchor: stripChangeMarks(m[2]).trim(), op, text: stripChangeMarks(m[4]).trim() });
         }
         return { patches, bad };
     }
@@ -1493,6 +1494,20 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
     /** AI 用 ⟪ ⟫ 标出的改动；正文里去掉，界面高亮时换成 MARK_OPEN/MARK_CLOSE */
     function stripChangeMarks(t) {
         return String(t || '').replace(/[⟪⟫]/g, '');
+    }
+
+    /**
+     * 正文里漏进了 ⟪⟫（旧版本补丁、按要求改时没去掉）：从正文里去掉，换成界面高亮的标记，
+     * 不然楼层里带着这两个符号、这层的高亮也对不上。返回新结果，没有就原样返回。
+     */
+    function settleChangeMarks(r) {
+        if (!r || !Array.isArray(r.finalParas) || !r.finalParas.some((p) => /[⟪⟫]/.test(p))) return r;
+        const finalParas = r.finalParas.map(stripChangeMarks);
+        const toMark = (p) => String(p).replace(/⟪/g, MARK_OPEN).replace(/⟫/g, MARK_CLOSE);
+        const old = Array.isArray(r.markedParas) && r.markedParas.length === r.finalParas.length ? r.markedParas : r.finalParas;
+        const markedParas = old.map(toMark);
+        const ok = markedParas.length === finalParas.length && markedParas.every((p, k) => stripMarks(p) === finalParas[k]);
+        return { ...r, finalParas, markedParas: ok ? markedParas : null };
     }
 
     function stripEchoedSource(text) {
@@ -1786,6 +1801,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
 
     /** opts.mark：补充的内容前后加上高亮标记 */
     function applyPatches(paras, patches, opts = {}) {
+        patches = (patches || []).map((pt) => (/[⟪⟫]/.test(`${pt.text}${pt.anchor}`) ? { ...pt, text: stripChangeMarks(pt.text), anchor: stripChangeMarks(pt.anchor) } : pt));
         const wrap = (t) => (opts.mark && t ? MARK_OPEN + t + MARK_CLOSE : t);
         const maxChars = Number(opts.maxPatchChars) || DEFAULT_SETTINGS.maxPatchChars;
         const byId = new Map(paras.map((p, i) => [p.id, i]));
@@ -3793,6 +3809,7 @@ ${blocks}`;
                     r.finalParas = ap.paras;
                     r.patchStats = { applied: ap.applied, failed: ap.failed, addedChars: ap.addedChars, moved: ap.moved, loose: ap.loose, rewritten: false };
                 }
+                Object.assign(r, settleChangeMarks(r));
                 const c = commit(st, i, r);
                 r.tableActions = c.out.tableActions;
                 r.tableLog = c.out.tableLog;
@@ -4178,6 +4195,7 @@ ${blocks}`;
             const markedOps = ed.ops.map((o) => ({ ...o, lines: o.lines.map(wrap) }));
             const markedNew = markedBase.length === paras.length ? applyEditOps(markedBase, markedOps).paras.concat(extras) : null;
             Object.assign(r, { raw, parsed, finalParas, markedParas: markedNew, edited: (old.edited || 0) + 1 });
+            Object.assign(r, settleChangeMarks(r));
             // 这次改的时候已经写进正文的补充句子，从「没放进去」里去掉
             if (r.patchStats && (r.patchStats.failed || []).length) r.patchStats = { ...r.patchStats, failed: pendingFailedPatches(r) };
             const st = replay(i);
@@ -5033,7 +5051,7 @@ ${sums}
         function restore(data) {
             if (!data) return;
             E.layers = data.layers || [];
-            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : r));
+            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : settleChangeMarks(r)));
             E.stats = data.stats || E.stats;
             E.reviewing = data.reviewing ?? null;
             E.cardInfo = data.cardInfo || null;
