@@ -1413,6 +1413,32 @@ describe('运行引擎', () => {
         expect(plain.engine.renderFloors()[0].mes).not.toContain('Plotline');
     });
 
+    it('AI 在补丁、按要求改里写了 ⟪⟫：正文里去掉，换成高亮；旧存档里漏进去的也清掉', async () => {
+        let eng = null;
+        const { engine } = makeEngine((layer, last) => {
+            if (/你是小说修改助手/.test(last)) return '<修改>\n[E1] 替换：她⟪换了一身衣服⟫。\n</修改>';
+            const p = eng.layers[layer].paras[1];
+            return reply({ patches: `P${p.id} | ${p.text.slice(0, 6)} | +⟪补的一句。⟫` });
+        });
+        eng = engine;
+        await engine.run();
+        const f0 = engine.results[0].finalParas.join('\n');
+        expect(f0).toContain('补的一句。');
+        expect(/[⟪⟫]/.test(f0)).toBe(false);
+        expect(engine.markedBody(0)).toContain('\uE000补的一句。\uE001');
+        await engine.editLayer(0, '改一下');
+        expect(engine.results[0].finalParas).toContain('她换了一身衣服。');
+        expect(engine.markedBody(0)).toContain('\uE000她换了一身衣服。\uE001');
+        // 旧版本存下来的：正文里还带着 ⟪⟫
+        const data = JSON.parse(JSON.stringify(engine.serialize()));
+        data.results[1].finalParas = ['开头⟪旧版漏的⟫结尾', ...data.results[1].finalParas.slice(1)];
+        data.results[1].markedParas = null;
+        engine.restore(data);
+        expect(engine.results[1].finalParas[0]).toBe('开头旧版漏的结尾');
+        expect(engine.markedBody(1)).toContain('开头\uE000旧版漏的\uE001结尾');
+        expect(/[⟪⟫]/.test(engine.renderFloors().find((x) => x.layer === 1).mes)).toBe(false);
+    });
+
     it('手动编辑其他标签：能改能删，正文里夹的也算，可以撤销', async () => {
         const { engine } = makeEngine((layer) => normal(layer) + '\n<Plotline>伏笔一</Plotline>\n<Calculated_data>次数: 1</Calculated_data>', { floorTags: 'Plotline,Calculated_data' });
         await engine.run();
