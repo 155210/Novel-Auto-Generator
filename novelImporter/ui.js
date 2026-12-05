@@ -169,7 +169,11 @@
     }
 
     async function pickExportDir() {
-        if (!canPickDir()) return toast(exportDirUnsupportedMsg(), 'warning');
+        if (!canPickDir()) {
+            const msg = exportDirUnsupportedMsg();
+            log(`选导出文件夹：${msg}`);
+            return toast(msg, 'warning');
+        }
         try {
             const h = await window.showDirectoryPicker({ id: 'nim-export', mode: 'readwrite' });
             State.exportDir = h;
@@ -194,8 +198,10 @@
     }
 
     function exportDirUnsupportedMsg() {
-        if (typeof window !== 'undefined' && window.isSecureContext === false) return '这个浏览器只在 https 或 localhost 打开酒馆时才能选文件夹（局域网 http 地址不行），现在照旧下载到浏览器的下载目录';
-        return '这个浏览器不支持选导出文件夹（Firefox、Safari、iPhone 都不支持），现在照旧下载到浏览器的下载目录';
+        const origin = (typeof location !== 'undefined' && location.origin) || '';
+        if (typeof window !== 'undefined' && window.isSecureContext === false)
+            return `现在的酒馆地址 ${origin} 是 http，浏览器只在 https 或 localhost 下允许选文件夹。可以在 Chrome 地址栏打开 chrome://flags/#unsafely-treat-insecure-origin-as-secure，把 ${origin} 填进去、选 Enabled、重启浏览器；不弄的话导出照旧下载到浏览器的下载目录`;
+        return '这个浏览器不支持选文件夹（要 Chrome 或 Edge，小米自带浏览器、Firefox、Via 等不支持），导出照旧下载到浏览器的下载目录';
     }
 
     /** 小说名当文件夹名：去掉系统不让用的字符 */
@@ -212,9 +218,8 @@
         if (!el) return;
         const clr = document.getElementById('nim-exportdir-clear');
         if (!canPickDir()) {
+            // 按钮不禁用：点了要能看到为什么不行
             el.textContent = exportDirUnsupportedMsg();
-            const pick = document.getElementById('nim-exportdir-pick');
-            if (pick) pick.disabled = true;
             if (clr) clr.hidden = true;
             return;
         }
