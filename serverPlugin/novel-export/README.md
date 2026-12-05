@@ -1,0 +1,30 @@
+# novel-export：小说导入改写的导出文件夹（酒馆服务端插件）
+
+柏宝阁这类内嵌网页、手机浏览器不能往指定文件夹写文件。酒馆在本机（Termux）跑的时候，装上这个插件，
+「小说导入改写」的导出（任务进度、聊天记录、世界书、角色卡、TXT 等）就由酒馆后台写进 `主文件夹/小说名/`，
+第一次导出某本小说时自动新建文件夹，换小说自动换文件夹。
+
+## 安装（Termux）
+
+```bash
+# 1. 让 Termux 能写手机存储（只要做一次，弹窗点允许）
+termux-setup-storage
+
+# 2. 放插件（酒馆目录不是 ~/SillyTavern 的话换成你的）
+cd ~/SillyTavern
+mkdir -p plugins/novel-export
+curl -L -o plugins/novel-export/index.mjs https://raw.githubusercontent.com/155210/Novel-Auto-Generator/main/serverPlugin/novel-export/index.mjs
+
+# 3. 打开服务端插件开关
+sed -i 's/^enableServerPlugins: false/enableServerPlugins: true/' config.yaml
+grep enableServerPlugins: config.yaml   # 应该显示 true
+```
+
+然后重启酒馆，刷新页面。设置 →「导入导出配置」→ 导出文件夹那里会出现输入框，填主文件夹
+（比如 `/storage/emulated/0/Download/小说导出`），点「保存」，提示能写就好了。
+
+## 说明
+
+- 只写 `.json`、`.jsonl`、`.txt`；文件夹名、文件名里的 `/`、`..` 等会被换掉，不会写到小说文件夹外面。
+- 主文件夹要写完整路径（`/` 或 `~/` 开头）。
+- 没装插件或写失败时，导出照旧走浏览器下载。

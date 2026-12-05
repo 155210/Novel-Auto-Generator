@@ -169,7 +169,11 @@
     }
 
     async function pickExportDir() {
-        if (!canPickDir()) return toast(exportDirUnsupportedMsg(), 'warning');
+        if (!canPickDir()) {
+            const msg = exportDirUnsupportedMsg();
+            log(`选导出文件夹：${msg}`);
+            return toast(msg, 'warning');
+        }
         try {
             const h = await window.showDirectoryPicker({ id: 'nim-export', mode: 'readwrite' });
             State.exportDir = h;
@@ -184,6 +188,7 @@
 
     async function clearExportDir() {
         State.exportDir = null;
+        setServerRoot('');
         try {
             await kvPut('exportDir', null);
         } catch (e) {
@@ -194,8 +199,85 @@
     }
 
     function exportDirUnsupportedMsg() {
-        if (typeof window !== 'undefined' && window.isSecureContext === false) return '这个浏览器只在 https 或 localhost 打开酒馆时才能选文件夹（局域网 http 地址不行），现在照旧下载到浏览器的下载目录';
-        return '这个浏览器不支持选导出文件夹（Firefox、Safari、iPhone 都不支持），现在照旧下载到浏览器的下载目录';
+        const origin = (typeof location !== 'undefined' && location.origin) || '';
+        if (typeof window !== 'undefined' && window.isSecureContext === false)
+            return `现在的酒馆地址 ${origin} 是 http，浏览器只在 https 或 localhost 下允许选文件夹。可以在 Chrome 地址栏打开 chrome://flags/#unsafely-treat-insecure-origin-as-secure，把 ${origin} 填进去、选 Enabled、重启浏览器；不弄的话导出照旧下载到浏览器的下载目录`;
+        return '这个浏览器不支持选文件夹（柏宝阁这类内嵌网页、小米自带浏览器、Firefox、Via 等都不支持）。酒馆在本机跑的话装上酒馆服务端插件 novel-export 就能用（见插件说明），不装导出照旧下载到浏览器的下载目录';
+    }
+
+    // ---- 酒馆服务端插件 novel-export：酒馆在本机（Termux）跑时由后台代写，柏宝阁等内嵌网页也能用 ----
+    const SERVER_ROOT_KEY = 'nim-export-server-root';
+
+    /** 插件在不在：{ defaultRoot } 或 false；结果缓存，装好后刷新页面才重新查 */
+    async function detectServer() {
+        if (State.exportServer !== undefined) return State.exportServer;
+        try {
+            const r = await fetch('/api/plugins/novel-export/ping', { cache: 'no-cache' });
+            const j = r.ok ? await r.json() : null;
+            State.exportServer = j && j.ok ? j : false;
+        } catch (e) {
+            State.exportServer = false;
+        }
+        return State.exportServer;
+    }
+
+    function serverRoot() {
+        try {
+            return localStorage.getItem(SERVER_ROOT_KEY) || '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function setServerRoot(v) {
+        try {
+            if (v) localStorage.setItem(SERVER_ROOT_KEY, v);
+            else localStorage.removeItem(SERVER_ROOT_KEY);
+        } catch (e) {
+            /* 存不了就算了 */
+        }
+    }
+
+    function stHeaders() {
+        const st = typeof window !== 'undefined' && window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : null;
+        return st && st.getRequestHeaders ? st.getRequestHeaders() : { 'Content-Type': 'application/json' };
+    }
+
+    async function serverPost(api, body) {
+        const r = await fetch(`/api/plugins/novel-export/${api}`, { method: 'POST', headers: stHeaders(), body: JSON.stringify(body) });
+        let j = null;
+        try {
+            j = await r.json();
+        } catch (e) {
+            /* 不是 JSON */
+        }
+        if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || `HTTP ${r.status}`);
+        return j;
+    }
+
+    /** 填好主文件夹点保存：先让后台试写一次，写得进才存 */
+    async function saveServerRoot() {
+        const input = document.getElementById('nim-exportdir-path');
+        const v = input ? input.value.trim() : '';
+        if (!v) {
+            setServerRoot('');
+            toast('已改回浏览器下载', 'info');
+            return renderExportDir();
+        }
+        try {
+            const j = await serverPost('check', { root: v });
+            setServerRoot(j.root);
+            toast(`导出主文件夹：${j.root}`, 'success');
+        } catch (e) {
+            toast(`这个文件夹用不了：${e.message}`, 'error');
+        }
+        renderExportDir();
+    }
+
+    /** 现在导出会不会进小说文件夹（决定任务进度文件名要不要带时间） */
+    async function hasExportTarget() {
+        if (serverRoot() && (await detectServer())) return true;
+        return !!(await getExportDir());
     }
 
     /** 小说名当文件夹名：去掉系统不让用的字符 */
@@ -211,10 +293,30 @@
         const el = document.getElementById('nim-exportdir-state');
         if (!el) return;
         const clr = document.getElementById('nim-exportdir-clear');
+        const pick = document.getElementById('nim-exportdir-pick');
+        const srvRow = document.getElementById('nim-exportdir-srv');
+        const srv = await detectServer();
+        if (srv) {
+            // 有服务端插件就用它：不挑浏览器，柏宝阁里也能用
+            const root = serverRoot();
+            if (srvRow) srvRow.hidden = false;
+            if (pick) pick.hidden = true;
+            const input = document.getElementById('nim-exportdir-path');
+            if (input && document.activeElement !== input) {
+                input.value = root;
+                input.placeholder = srv.defaultRoot || '/storage/emulated/0/Download/小说导出';
+            }
+            el.textContent = root
+                ? `由酒馆后台写到「${root}/${novelFolderName()}/」，换小说会自动换到那本的文件夹，第一次导出时新建`
+                : `没填，导出照旧下载。在下面填主文件夹（比如 ${srv.defaultRoot}）点保存`;
+            if (clr) clr.hidden = !root;
+            return;
+        }
+        if (srvRow) srvRow.hidden = true;
+        if (pick) pick.hidden = false;
         if (!canPickDir()) {
+            // 按钮不禁用：点了要能看到为什么不行
             el.textContent = exportDirUnsupportedMsg();
-            const pick = document.getElementById('nim-exportdir-pick');
-            if (pick) pick.disabled = true;
             if (clr) clr.hidden = true;
             return;
         }
@@ -228,6 +330,18 @@
      * content 可以是 Promise（比如要先打包插图），先在点击的那一刻拿到写入权限，再等内容。
      */
     async function saveExport(content, filename, mime = 'application/json') {
+        const sroot = serverRoot();
+        if (sroot && (await detectServer())) {
+            try {
+                const data = await content;
+                const text = data instanceof Blob ? await data.text() : String(data);
+                const j = await serverPost('save', { root: sroot, folder: novelFolderName(), name: filename, content: text });
+                return toast(`已存到「${j.path}」`, 'success');
+            } catch (e) {
+                toast(`写不进导出文件夹（${e.message}），改为浏览器下载`, 'warning');
+                return download(await content, filename, mime);
+            }
+        }
         const root = await getExportDir();
         if (!root) return download(await content, filename, mime);
         try {
@@ -1886,7 +2000,7 @@ onmessage = async (e) => {
     }
 
     async function exportTask() {
-        const dir = await getExportDir();
+        const dir = await hasExportTarget();
         const name = dir ? `${baseName()}-任务-${stamp()}.json` : `${baseName()}-任务.json`;
         await saveExport(Promise.resolve().then(() => JSON.stringify(snapshot())), name);
     }
@@ -7639,6 +7753,7 @@ onmessage = async (e) => {
              <button id="nim-cfg-reset" class="nim-btn ghost sm">恢复默认提示词</button>
            </div>
            <div class="nim-row"><span class="nim-muted nim-grow">导出文件夹：<span id="nim-exportdir-state"></span></span><button id="nim-exportdir-pick" class="nim-btn sm">选主文件夹</button><button id="nim-exportdir-clear" class="nim-btn ghost sm" hidden>改回浏览器下载</button></div>
+           <div class="nim-row" id="nim-exportdir-srv" hidden><input id="nim-exportdir-path" class="nim-input nim-grow" type="text" placeholder="/storage/emulated/0/Download/小说导出"><button id="nim-exportdir-save" class="nim-btn sm">保存</button></div>
            <div class="nim-row">
              <button id="nim-task-export" class="nim-btn sm">导出任务进度</button>
              <label class="nim-btn sm">导入任务进度<input type="file" id="nim-task-import" accept=".json" hidden></label>
@@ -8741,6 +8856,7 @@ button.nim-step:hover{background:var(--surface2);}
         on('nim-task-export', 'click', exportTask);
         on('nim-exportdir-pick', 'click', pickExportDir);
         on('nim-exportdir-clear', 'click', clearExportDir);
+        on('nim-exportdir-save', 'click', saveServerRoot);
         renderExportDir();
         document.querySelectorAll('#nim-modal [data-reset]').forEach((b) =>
             b.addEventListener('click', (ev) => {
