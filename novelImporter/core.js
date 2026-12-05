@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.25';
+    const VERSION = '1.6.26';
 
     // ============================================
     // 默认配置
