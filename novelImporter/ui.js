@@ -127,6 +127,134 @@
         }, 1000);
     }
 
+    // ============================================
+    // 导出文件夹：选一个主文件夹，每本小说导出到「主文件夹/小说名/」
+    // 要浏览器支持 showDirectoryPicker（电脑版 Chrome/Edge、新版安卓 Chrome），且页面是 https 或 localhost；
+    // 不支持或没选时照旧走浏览器下载，文件名本来就带小说名
+    // ============================================
+
+    function canPickDir() {
+        return typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function' && window.isSecureContext !== false;
+    }
+
+    async function kvPut(key, value) {
+        const db = await openDB();
+        await new Promise((res, rej) => {
+            const tx = db.transaction([STORE], 'readwrite');
+            if (value === null) tx.objectStore(STORE).delete(key);
+            else tx.objectStore(STORE).put({ key, value, time: Date.now() });
+            tx.oncomplete = res;
+            tx.onerror = () => rej(tx.error);
+        });
+    }
+
+    async function kvGet(key) {
+        try {
+            const db = await openDB();
+            return await new Promise((res) => {
+                const req = db.transaction([STORE], 'readonly').objectStore(STORE).get(key);
+                req.onsuccess = () => res(req.result ? req.result.value : null);
+                req.onerror = () => res(null);
+            });
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /** 选过的主文件夹句柄存在 IndexedDB 里，刷新后还在（浏览器可能要再点一次「允许」） */
+    async function getExportDir() {
+        if (!canPickDir()) return null;
+        if (State.exportDir === undefined) State.exportDir = (await kvGet('exportDir')) || null;
+        return State.exportDir;
+    }
+
+    async function pickExportDir() {
+        if (!canPickDir()) return toast(exportDirUnsupportedMsg(), 'warning');
+        try {
+            const h = await window.showDirectoryPicker({ id: 'nim-export', mode: 'readwrite' });
+            State.exportDir = h;
+            await kvPut('exportDir', h);
+            toast(`导出主文件夹：${h.name}`, 'success');
+        } catch (e) {
+            if (e && e.name === 'AbortError') return;
+            toast(`选文件夹失败：${e.message}`, 'error');
+        }
+        renderExportDir();
+    }
+
+    async function clearExportDir() {
+        State.exportDir = null;
+        try {
+            await kvPut('exportDir', null);
+        } catch (e) {
+            /* 清不掉也无所谓，下次选新的会覆盖 */
+        }
+        toast('已改回浏览器下载', 'info');
+        renderExportDir();
+    }
+
+    function exportDirUnsupportedMsg() {
+        if (typeof window !== 'undefined' && window.isSecureContext === false) return '这个浏览器只在 https 或 localhost 打开酒馆时才能选文件夹（局域网 http 地址不行），现在照旧下载到浏览器的下载目录';
+        return '这个浏览器不支持选导出文件夹（Firefox、Safari、iPhone 都不支持），现在照旧下载到浏览器的下载目录';
+    }
+
+    /** 小说名当文件夹名：去掉系统不让用的字符 */
+    function novelFolderName() {
+        const s = baseName()
+            .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+            .replace(/[. ]+$/, '')
+            .trim();
+        return s.slice(0, 120) || '小说';
+    }
+
+    async function renderExportDir() {
+        const el = document.getElementById('nim-exportdir-state');
+        if (!el) return;
+        const clr = document.getElementById('nim-exportdir-clear');
+        if (!canPickDir()) {
+            el.textContent = exportDirUnsupportedMsg();
+            const pick = document.getElementById('nim-exportdir-pick');
+            if (pick) pick.disabled = true;
+            if (clr) clr.hidden = true;
+            return;
+        }
+        const h = await getExportDir();
+        el.textContent = h ? `导出到「${h.name}/${novelFolderName()}/」，换小说会自动换到那本的文件夹，第一次导出时新建` : '没选，导出照旧下载到浏览器的下载目录';
+        if (clr) clr.hidden = !h;
+    }
+
+    /**
+     * 导出一个文件：选了主文件夹就写进「主文件夹/小说名/」，否则照旧下载。
+     * content 可以是 Promise（比如要先打包插图），先在点击的那一刻拿到写入权限，再等内容。
+     */
+    async function saveExport(content, filename, mime = 'application/json') {
+        const root = await getExportDir();
+        if (!root) return download(await content, filename, mime);
+        try {
+            let perm = root.queryPermission ? await root.queryPermission({ mode: 'readwrite' }) : 'granted';
+            if (perm !== 'granted' && root.requestPermission) perm = await root.requestPermission({ mode: 'readwrite' });
+            if (perm !== 'granted') throw new Error('浏览器没给这个文件夹的写入权限');
+            const sub = await root.getDirectoryHandle(novelFolderName(), { create: true });
+            const data = await content;
+            const blob = data instanceof Blob ? data : new Blob([data], { type: `${mime};charset=utf-8` });
+            const fh = await sub.getFileHandle(filename, { create: true });
+            const w = await fh.createWritable();
+            await w.write(blob);
+            await w.close();
+            toast(`已存到「${root.name}/${sub.name}/${filename}」`, 'success');
+        } catch (e) {
+            toast(`写不进导出文件夹（${e.message}），改为浏览器下载`, 'warning');
+            download(await content, filename, mime);
+        }
+    }
+
+    /** 任务进度存进小说文件夹时带上时间，每次导出都留一份，不覆盖上一次的 */
+    function stamp() {
+        const d = new Date();
+        const p = (x) => String(x).padStart(2, '0');
+        return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    }
+
     function readFileText(file) {
         return file.text();
     }
@@ -1712,10 +1840,10 @@ onmessage = async (e) => {
         const n = out.cardName;
         if (kind === 'chat' && out.nameNote) log(out.nameNote);
         if (kind === 'chat' && out.sumNote) log(out.sumNote);
-        if (kind === 'chat') attachImages(out.chat, n, false).then((chat) => download(C.chatToJsonl(applyCarry(chat)), `${n}.jsonl`, 'application/jsonl'));
-        else if (kind === 'world') download(JSON.stringify(out.worldbook, null, 2), `${out.worldName}.json`);
+        if (kind === 'chat') saveExport(attachImages(out.chat, n, false).then((chat) => C.chatToJsonl(applyCarry(chat))), `${n}.jsonl`, 'application/jsonl');
+        else if (kind === 'world') saveExport(JSON.stringify(out.worldbook, null, 2), `${out.worldName}.json`);
         else if (kind === 'card')
-            download(
+            saveExport(
                 JSON.stringify(
                     C.buildCharacterCard({ name: n, description: State.meta.description, scenario: State.meta.scenario, worldName: out.worldName, worldbook: out.worldbook }),
                     null,
@@ -1723,14 +1851,14 @@ onmessage = async (e) => {
                 ),
                 `${n}.card.json`,
             );
-        else if (kind === 'persona') download(out.persona.description, `${n}-用户人设.txt`, 'text/plain');
-        else if (kind === 'tables') download(JSON.stringify(out.tables, null, 2), `${n}-表格.json`);
-        else if (kind === 'glossary') download(JSON.stringify(State.engine.finalState().glossary || [], null, 2), `${n}-术语表.json`);
+        else if (kind === 'persona') saveExport(out.persona.description, `${n}-用户人设.txt`, 'text/plain');
+        else if (kind === 'tables') saveExport(JSON.stringify(out.tables, null, 2), `${n}-表格.json`);
+        else if (kind === 'glossary') saveExport(JSON.stringify(State.engine.finalState().glossary || [], null, 2), `${n}-术语表.json`);
         else if (kind === 'txt') {
             const txt = out.floors
                 .map((f) => `${f.heading || f.title}\n\n${f.body.replace(C.IMAGE_MARKER_RE, '[插图$1]')}`)
                 .join('\n\n');
-            download(txt, `${n}-改写.txt`, 'text/plain');
+            saveExport(txt, `${n}-改写.txt`, 'text/plain');
         }
     }
 
@@ -1757,8 +1885,10 @@ onmessage = async (e) => {
         }
     }
 
-    function exportTask() {
-        download(JSON.stringify(snapshot()), `${baseName()}-任务.json`);
+    async function exportTask() {
+        const dir = await getExportDir();
+        const name = dir ? `${baseName()}-任务-${stamp()}.json` : `${baseName()}-任务.json`;
+        await saveExport(Promise.resolve().then(() => JSON.stringify(snapshot())), name);
     }
 
     async function importTask(file) {
@@ -7371,6 +7501,7 @@ onmessage = async (e) => {
         renderProgress();
         renderLayers();
         renderDetail();
+        renderExportDir();
         renderButtons();
         renderExportSum();
         if (State.tab === 'settings') renderSetHub();
@@ -7501,12 +7632,13 @@ onmessage = async (e) => {
       ${card(
           'cfg',
           '导入导出配置',
-          '配置和任务进度的备份、恢复默认提示词',
+          '配置和任务进度的备份、导出文件夹、恢复默认提示词',
           `<div class="nim-row">
              <button id="nim-cfg-export" class="nim-btn sm">导出配置</button>
              <label class="nim-btn sm">导入配置<input type="file" id="nim-cfg-import" accept=".json" hidden></label>
              <button id="nim-cfg-reset" class="nim-btn ghost sm">恢复默认提示词</button>
            </div>
+           <div class="nim-row"><span class="nim-muted nim-grow">导出文件夹：<span id="nim-exportdir-state"></span></span><button id="nim-exportdir-pick" class="nim-btn sm">选主文件夹</button><button id="nim-exportdir-clear" class="nim-btn ghost sm" hidden>改回浏览器下载</button></div>
            <div class="nim-row">
              <button id="nim-task-export" class="nim-btn sm">导出任务进度</button>
              <label class="nim-btn sm">导入任务进度<input type="file" id="nim-task-import" accept=".json" hidden></label>
@@ -8607,6 +8739,9 @@ button.nim-step:hover{background:var(--surface2);}
             renderCategories();
         });
         on('nim-task-export', 'click', exportTask);
+        on('nim-exportdir-pick', 'click', pickExportDir);
+        on('nim-exportdir-clear', 'click', clearExportDir);
+        renderExportDir();
         document.querySelectorAll('#nim-modal [data-reset]').forEach((b) =>
             b.addEventListener('click', (ev) => {
                 ev.preventDefault();
