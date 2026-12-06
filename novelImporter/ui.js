@@ -3837,7 +3837,7 @@ onmessage = async (e) => {
                 ${ov.request ? `<div class="nim-muted">你的要求：${esc(ov.request)}</div>` : ''}
                 ${ov.idea ? `<div>${esc(ov.idea)}</div>` : ''}
                 ${ov.facts && ov.facts.length ? `<div class="nim-sub">新设定（全书生效）</div><ul>${ov.facts.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}
-                <div class="nim-row">${ov.facts && ov.facts.length ? `<button class="nim-btn sm ${ov.applied ? '' : 'primary'}" data-map-act="overall-facts" ${ov.applied ? 'disabled' : ''}>${ov.applied ? '新设定已加进事实账本' : '把新设定加进事实账本'}</button>` : ''}${ov.applied ? '<button class="nim-btn sm" data-map-act="ledger-open">看事实账本</button>' : ''}<button class="nim-btn sm ghost" data-map-act="overall-drop">不要这个方案</button></div>
+                <div class="nim-row">${ov.facts && ov.facts.length ? `<button class="nim-btn sm ${ov.applied ? '' : 'primary'}" data-map-act="overall-facts" ${ov.applied ? 'disabled' : ''}>${ov.applied ? '新设定已加进事实账本' : '把新设定加进事实账本'}</button>` : ''}${ov.applied ? '<button class="nim-btn sm" data-map-act="ledger-open">看事实账本</button>' : ''}<button class="nim-btn sm ghost" data-map-act="overall-drop">不要这个方案</button><button class="nim-btn sm ghost" data-map-act="clear-instr">清空各层改写指令</button></div>
                 ${ov.rounds && ov.rounds.length ? `<details class="nim-fold nim-subfold"><summary>已按你的意见改了 ${ov.rounds.length} 轮</summary><ol>${ov.rounds.map((f) => `<li>${esc(f)}</li>`).join('')}</ol></details>` : ''}
                 <div class="nim-field nim-mt"><label>对这个方案的意见（AI 按意见接着改）</label>
                   <textarea id="nim-map-overall-fb" class="nim-input nim-textarea" rows="3" placeholder="比如：沙耶香和主角的关系保留主仆，但要是她自愿的；第 3 层的改法太突兀，换个过渡">${esc(mapUi.overallFb || '')}</textarea>
@@ -4458,7 +4458,7 @@ onmessage = async (e) => {
             // 新设定没变就保持「已加进账本」；变了要重新加（加的时候会换掉旧的那几条）
             const sameFacts = ov && ov.applied && JSON.stringify(ov.facts) === JSON.stringify(r.facts);
             State.plan = {
-                ...PM.bumpPlanGen(State.plan),
+                ...PM.bumpPlanGen(State.plan, ov && (ov.points || [])),
                 overallReq: request,
                 overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (ov && ov.appliedFacts) || [] },
                 suggestions: r.points,
@@ -4684,6 +4684,16 @@ onmessage = async (e) => {
                 renderMap();
             } else if (act === 'sugg-take') takeSuggestion(Number(b.dataset.k));
             else if (act === 'sugg-all') takeAllSuggestions();
+            else if (act === 'clear-instr') {
+                const n = Object.keys(State.plan.layers || {}).filter((k) => PM.layerPlan(State.plan, Number(k)).instruction).length;
+                if (!n) return toast('各层都没有改写指令', 'info');
+                if (!confirm(`清空 ${n} 层的改写指令？（新大纲、插入、接回、跳过等不动；你手写的指令也会一起清掉）`)) return;
+                const r = PM.clearAllInstructions(State.plan);
+                State.plan = r.plan;
+                savePlan();
+                renderMap();
+                toast(`清空了 ${r.count} 层的改写指令`, 'success');
+            }
             else if (act === 'overall-facts') applyOverallFacts();
             else if (act === 'ledger-open') $('nim-ledger-edit').click();
             else if (act === 'overall-revise') {

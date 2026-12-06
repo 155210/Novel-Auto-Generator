@@ -307,10 +307,37 @@
         return { ...p, layers };
     }
 
-    /** 出了新一版改写点：版本号 +1，之前采用的算旧版 */
-    function bumpPlanGen(plan) {
-        const p = normalizePlan(plan);
+    /**
+     * 出了新一版改写点：版本号 +1，之前采用的算旧版。
+     * prevPoints：上一版整体方案的改写点。老版本采用时没有记录，这里把还原样留在各层指令里的那几条补记上，好在下次采用时撤掉。
+     */
+    function bumpPlanGen(plan, prevPoints) {
+        let p = normalizePlan(plan);
+        if (Array.isArray(prevPoints) && prevPoints.length) {
+            const have = new Set(p.adopted.map((a) => `${a.layer}\u0000${a.text}`));
+            const add = [];
+            for (const x of prevPoints) {
+                const text = String((x && x.change) || '').trim();
+                if (!text || have.has(`${x.layer}\u0000${text}`)) continue;
+                if (!layerPlan(p, x.layer).instruction.includes(text)) continue;
+                have.add(`${x.layer}\u0000${text}`);
+                add.push({ layer: x.layer, text, gen: p.gen, resume: null });
+            }
+            if (add.length) p = { ...p, adopted: [...p.adopted, ...add] };
+        }
         return { ...p, gen: p.gen + 1 };
+    }
+
+    /** 清空所有层的改写指令（新大纲、插入等不动），返回 { plan, count } */
+    function clearAllInstructions(plan) {
+        let p = normalizePlan(plan);
+        let count = 0;
+        for (const k of Object.keys(p.layers)) {
+            if (!layerPlan(p, Number(k)).instruction) continue;
+            p = setLayerPlan(p, Number(k), { instruction: '' });
+            count += 1;
+        }
+        return { plan: { ...p, adopted: [] }, count };
     }
 
     function removeOnce(instr, text) {
@@ -865,6 +892,7 @@ ${after || '（到结尾）'}
         parseOverallResponse,
         pointKey,
         bumpPlanGen,
+        clearAllInstructions,
         stripOldAdopted,
         adoptPoint,
         composeFeedback,
