@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.30';
+    const VERSION = '1.6.31';
 
     // ============================================
     // 默认配置
@@ -1421,6 +1421,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         const reminders = [];
         if (aiUserName(s, state, tr)) reminders.push((s.aliasReplaceBy || 'mixed') === 'mixed' && !tr ? `主角的易混称呼（${aiAliasesOf(s, state).join('、')}）确实指主角时写成 ${target}，全名不用管；本层出现新的昵称也照这个办法判断；带「君」「酱」「同学」等后缀的只换名字部分，后缀保留（「${target}君」）` : `指主角的名字和称呼一律写成 ${target}；带「君」「酱」「同学」等后缀的只换名字部分，后缀保留（「${target}君」）`);
         if (wrLines.length) reminders.push(`按「名称和称呼替换」换掉：${wrLines.join('；')}`);
+        if (tr) reminders.push(`<${s.bodyTag}> 要从第一段写到最后一段，每段都写出实际正文，不能写「（此段已被改写补丁替换）」「（略）」「（同原文）」这类占位说明`);
         if (cmp) reminders.push(tr ? '对照外文原文把误译、漏译直接在正文里改对' : '先对照外文原文校对：误译、漏译、括号里的存疑句写进 <校对>，没有就写「无」；<校对> 只管翻译对不对，扩写照常写在 <补丁> 里');
         if (custom.length) reminders.push(`每层都要输出 ${custom.map((t) => `<${t.tag}>`).join('、')}，写在正文后面（不要夹在正文里），按上一份的内容和本层剧情更新，没变化也照抄完整的一份`);
         if ((extra.outputRules || '').trim()) reminders.push('正文（补丁的补充内容、<改写正文>、译文）照「输出要求（来自酒馆里开着的世界书）」里的每一条写，剧情改写时也一样');
@@ -1630,6 +1631,19 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         return out.join('\n');
     }
 
+    /**
+     * 正文里单独一行、整行被括号包着的占位说明：
+     * 「（此段已被改写补丁替换）」「【此处省略】」「（同原文，略）」「(见补丁)」……
+     * 只认括号里带「替换 / 省略 / 略 / 同原文 / 补丁 / 不变」这类说明的，正常的括号旁白不算。
+     */
+    const PLACEHOLDER_LINE_RE = /^[（(【\[［〔]\s*(?:此段|本段|该段|这段|此处|这里|以下|以上|下略|后略|中略|P\d+)?[^）)】\]］〕\n]{0,24}?(?:已被|已经被|被)?[^）)】\]］〕\n]{0,12}?(?:替换|省略|略去|略过|从略|同原文|与原文相同|原文不变|见补丁|改写补丁|补丁|内容不变|不变)[^）)】\]］〕\n]{0,16}[）)】\]］〕]$/;
+    function findPlaceholderLines(text) {
+        return String(text || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l && l.length <= 60 && PLACEHOLDER_LINE_RE.test(l));
+    }
+
     function parseLayerResponse(raw, opts = {}) {
         const errors = [];
         const warnings = [];
@@ -1739,6 +1753,11 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
                     warnings.push(`<改写正文> 写成了补丁格式，已按 ${conv.patches.length} 条补丁处理`);
                 } else errors.push('<改写正文> 里混进了补丁行（P段号 | 锚点 | …）或「同原文」省略，改写正文要写完整');
             }
+        }
+        // 整层输出的正文里夹了「（此段已被改写补丁替换）」「（同上，略）」这类占位行：这段正文就丢了，要重写
+        if (rewritten.closed && rewritten.content && !rewriteAsPatch && !errors.some((e) => e.includes('混进了补丁行'))) {
+            const ph = findPlaceholderLines(stripChangeMarks(rewritten.content));
+            if (ph.length) errors.push(`<${opts.translate ? bodyTag : '改写正文'}> 里有 ${ph.length} 处占位文字（如「${ph[0].slice(0, 30)}」），那几段正文没写出来，要整层写完整`);
         }
         const aliases = alias.closed
             ? uniq(alias.content.split(/[/／、,，\n]/).map((x) => x.trim()).filter((x) => x && x !== '无'))
@@ -6150,6 +6169,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         promptBreakdown,
         parsePatchLines,
         parseFixLines,
+        findPlaceholderLines,
         findDoubtsIn,
         FIX_TYPES,
         parseLayerResponse,
