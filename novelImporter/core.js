@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.33';
+    const VERSION = '1.6.34';
 
     // ============================================
     // 默认配置
@@ -1162,7 +1162,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
     }
 
     function parseEditResponse(reply) {
-        const text = String(reply || '');
+        const text = dropThinking(String(reply || ''), /<(?:修改|整层重做)>/);
         const full = extractTag(text, '整层重做');
         const sum = extractTag(text, '摘要');
         const nf = extractTag(text, '新事实');
@@ -1662,7 +1662,24 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             .filter((l) => l && l.length <= 60 && PLACEHOLDER_LINE_RE.test(l));
     }
 
-    function parseLayerResponse(raw, opts = {}) {
+    /**
+     * 回复里有思考段（<thinking>…</thinking>、<think>…</think>）时，只看最后一个结束标签后面的部分：
+     * AI 在思考里提到 <改写正文>、写了半截标签，不能当成正式输出。
+     * 后面连 <bt> 都没有（比如思考标签没闭合、正文写在思考里）就还用整段。
+     */
+    function dropThinking(raw, need = /<bt>/i) {
+        const s = String(raw || '');
+        const re = /<\/(?:thinking|think)>/gi;
+        let last = -1;
+        let m;
+        while ((m = re.exec(s))) last = m.index + m[0].length;
+        if (last < 0) return s;
+        const rest = s.slice(last);
+        return need.test(rest) ? rest : s;
+    }
+
+    function parseLayerResponse(raw0, opts = {}) {
+        const raw = dropThinking(raw0);
         const errors = [];
         const warnings = [];
         const title = extractTag(raw, 'bt');
@@ -6189,6 +6206,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         parseFixLines,
         findPlaceholderLines,
         stripParaLabels,
+        dropThinking,
         findDoubtsIn,
         FIX_TYPES,
         parseLayerResponse,
