@@ -196,3 +196,21 @@ describe('整层正文里的占位行', () => {
         expect(r.errors.some((e) => e.includes('占位文字'))).toBe(true);
     });
 });
+
+describe('整层正文里抄进来的 [P段号]', () => {
+    const Cx = globalThis.NovelImporterCore;
+    it('两行以上行首带 [P数字] 就去掉，单独一处不动', () => {
+        expect(Cx.stripParaLabels('[P1]第一段。\n[P2]第二段。\n第三段。')).toBe('第一段。\n第二段。\n第三段。');
+        expect(Cx.stripParaLabels('[P1]只有一处。\n第二段。')).toBe('[P1]只有一处。\n第二段。');
+    });
+    it('改写正文里的段号进不了楼层', () => {
+        const raw = '<bt>标题</bt><摘要>摘要</摘要><改写判定>{"触发": true, "规则": "x"}</改写判定><改写正文>\n[P1]第一段改好了。\n[P2]第二段也改了。\n</改写正文>';
+        const r = Cx.parseLayerResponse(raw, { sourceChars: 20 });
+        expect(r.rewrittenText.trim()).toBe('第一段改好了。\n第二段也改了。');
+        expect(r.rewrittenText.includes('[P')).toBe(false);
+    });
+    it('补丁内容开头带 [P段号] 也去掉', () => {
+        const r = Cx.parseLayerResponse('<bt>t</bt><摘要>s</摘要><补丁>\nP3 | 锚点 | ++[P3]新的一段\n</补丁>', {});
+        expect(r.patches[0].text).toBe('新的一段');
+    });
+});

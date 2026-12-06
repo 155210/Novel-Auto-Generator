@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.31';
+    const VERSION = '1.6.32';
 
     // ============================================
     // 默认配置
@@ -1576,7 +1576,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             }
             const op = m[3] === '++' ? 'para' : m[3] === '+' ? 'after' : 'replace';
             // ⟪⟫ 是改写正文里的改动标记，补丁里写了也不能进正文
-            patches.push({ pid: Number(m[1]), anchor: stripChangeMarks(m[2]).trim(), op, text: stripChangeMarks(m[4]).trim() });
+            patches.push({ pid: Number(m[1]), anchor: stripChangeMarks(m[2]).replace(/^[\[［【]P\d+[\]］】]\s*/, '').trim(), op, text: stripChangeMarks(m[4]).trim().replace(/^[\[［【]P\d+[\]］】]\s*/, '') });
         }
         return { patches, bad };
     }
@@ -1602,6 +1602,24 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         const markedParas = old.map(toMark);
         const ok = markedParas.length === finalParas.length && markedParas.every((p, k) => stripMarks(p) === finalParas[k]);
         return { ...r, finalParas, markedParas: ok ? markedParas : null };
+    }
+
+    /** AI 把原文里的 [P段号] 抄进了整层正文：两行以上行首带 [P数字] 就全去掉 */
+    function stripParaLabels(text) {
+        const lines = String(text || '').split('\n');
+        const LABEL = /^(\s*)[\[［【]P\d+[\]］】]\s*/;
+        if (lines.filter((l) => LABEL.test(l)).length < 2) return text;
+        return lines.map((l) => l.replace(LABEL, '$1')).join('\n');
+    }
+
+    /** 旧版存下的结果里，楼层每段开头还带着抄进来的 [P段号]：读档时去掉 */
+    function dropParaLabels(r) {
+        if (!r || !Array.isArray(r.finalParas)) return r;
+        const LABEL = /^[\[［【]P\d+[\]］】]\s*/;
+        const lab = (p) => LABEL.test(String(p).replace(/^[\uE000\uE001]+/, ''));
+        if (r.finalParas.filter(lab).length < 2) return r;
+        const cut = (p) => String(p).replace(/^([\uE000\uE001]*)[\[［【]P\d+[\]］】]\s*/, '$1');
+        return { ...r, finalParas: r.finalParas.map(cut), markedParas: Array.isArray(r.markedParas) ? r.markedParas.map(cut) : r.markedParas };
     }
 
     function stripEchoedSource(text) {
@@ -1773,9 +1791,9 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             summary: summary.content,
             patches,
             badPatchLines: bad,
-            rewrittenText: rewritten.closed && !rewriteAsPatch ? stripChangeMarks(opts.translate ? stripEchoedSource(rewritten.content) : rewritten.content) : null,
+            rewrittenText: rewritten.closed && !rewriteAsPatch ? stripChangeMarks(opts.translate ? stripEchoedSource(rewritten.content) : stripParaLabels(rewritten.content)) : null,
             // 带 ⟪⟫ 改动标记的版本，只给界面高亮用
-            markedText: rewritten.closed && !rewriteAsPatch && /[⟪⟫]/.test(rewritten.content) ? (opts.translate ? stripEchoedSource(rewritten.content) : rewritten.content) : null,
+            markedText: rewritten.closed && !rewriteAsPatch && /[⟪⟫]/.test(rewritten.content) ? (opts.translate ? stripEchoedSource(rewritten.content) : stripParaLabels(rewritten.content)) : null,
             divergence,
             aliases,
             worldbook,
@@ -5318,7 +5336,7 @@ ${sums}
         function restore(data) {
             if (!data) return;
             E.layers = data.layers || [];
-            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : settleChangeMarks(r)));
+            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : dropParaLabels(settleChangeMarks(r))));
             E.stats = data.stats || E.stats;
             E.reviewing = data.reviewing ?? null;
             E.cardInfo = data.cardInfo || null;
@@ -6170,6 +6188,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         parsePatchLines,
         parseFixLines,
         findPlaceholderLines,
+        stripParaLabels,
         findDoubtsIn,
         FIX_TYPES,
         parseLayerResponse,
