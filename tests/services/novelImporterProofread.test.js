@@ -214,3 +214,18 @@ describe('整层正文里抄进来的 [P段号]', () => {
         expect(r.patches[0].text).toBe('新的一段');
     });
 });
+
+describe('思考段里的标签不算正式输出', () => {
+    const Cx = globalThis.NovelImporterCore;
+    it('思考里提到 <改写正文>…</改写正文>，正式输出是补丁：按补丁处理', () => {
+        const raw = '<thinking>格式是 <改写正文>…</改写正文>，这层只改几段，用补丁。</thinking>\n<bt>标题</bt><摘要>摘要</摘要><补丁>\nP3 | 锚点 | +补充一句\n</补丁>';
+        const r = Cx.parseLayerResponse(raw, {});
+        expect(r.ok).toBe(true);
+        expect(r.patches).toHaveLength(1);
+        expect(r.rewrittenText).toBe(null);
+    });
+    it('思考没闭合或后面没有正式输出，用整段', () => {
+        expect(Cx.dropThinking('<bt>t</bt></thinking>没有了')).toBe('<bt>t</bt></thinking>没有了');
+        expect(Cx.dropThinking('<think>x</think><bt>t</bt>')).toBe('<bt>t</bt>');
+    });
+});
