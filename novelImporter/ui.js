@@ -66,6 +66,8 @@
         planBook: '', // 剧情地图属于哪本书（全文哈希），导入别的书时清空地图
         stWorlds: null, // 酒馆里开着的世界书：[{name, source, count, chars, rules}]，开始处理时重读
         outputRules: '', // 勾选的那几本拼成的输出要求
+        compareText: '', // 对照原文：小说是中文译文时另选的外文原文，每层带上对应章节让 AI 校对译文
+        compareName: '',
         images: [], // EPUB 插图：[{id, name, mime, data(base64)}]，正文里是〔插图id〕
         imagePaths: null, // 已上传到酒馆的插图：{card, map: {id: path}}
         tab: 'file',
@@ -498,6 +500,9 @@
                 hint: '改了不用重新分层，之后跑的层（包括重 roll）按新模式；已经跑完的层不变',
             },
             { key: 'glossaryEnabled', label: '翻译时用术语表统一人名地名', type: 'check', hint: '每层顺带补充新词，只发给 AI，不进正文' },
+            { key: 'compareFluency', label: '对照原文时也改读不通的句子', type: 'check', hint: '导入了对照原文才有用。关掉就只改误译、漏译、术语，不动文笔' },
+            { key: 'compareDoubt', label: '对照原文时重点核对（）里的存疑句', type: 'check', hint: '译者把拿不准的句子用括号括起来的：译对了去掉括号，译错了改对再去掉括号' },
+            { key: 'compareRegex', label: '对照原文的章节标题规则（正则）', type: 'text', hint: '空着用默认：认第1話、１話、第一章、プロローグ、幕間、あとがき 等。原文章节对不上时改这里' },
             { key: 'glossaryMax', label: '每层最多带多少条术语', type: 'number', hint: '只带本层原文里出现的，默认 300' },
             {
                 key: 'titleMode',
@@ -736,7 +741,7 @@
     /** 不常用的设置：收在每组最下面，只列名字，要用再点开 */
     const ADV_KEYS = new Set(
         `chapterRegex adRemovePrevLine repeatParaLimit repeatParaMinChars keepSeparatorLines cleanKeep
-         glossaryMax bodyTitleFormat bodyBlankLines
+         glossaryMax bodyTitleFormat bodyBlankLines compareRegex
          maxPatchChars outputFormat jsonReminder extraRules prevTailChars carryTags recapLayers
          aliasBlacklist aliasReplaceBy aliasAmbiguous customTags floorTagsBefore floorTags
          worldbookContextChars wbUpdateMode floorSummaryTemplate plotPosition plotDepth plotOrder plotAutoIncrement
@@ -1570,6 +1575,8 @@ onmessage = async (e) => {
             planBook: State.planBook,
             images: State.images,
             imagePaths: State.imagePaths,
+            compareText: State.compareText,
+            compareName: State.compareName,
             meta: State.meta,
             engine: State.engine ? State.engine.serialize() : null,
         };
@@ -1595,6 +1602,8 @@ onmessage = async (e) => {
         State.planBook = snap.planBook || '';
         State.images = snap.images || [];
         State.imagePaths = snap.imagePaths || null;
+        State.compareText = snap.compareText || '';
+        State.compareName = snap.compareName || '';
         State.meta = { ...State.meta, ...(snap.meta || {}) };
         if (snap.engine) {
             State.engine = makeEngine(snap.engine.settings);
@@ -1632,6 +1641,10 @@ onmessage = async (e) => {
             },
             get glossaryRemoved() {
                 return State.glossaryRemoved;
+            },
+            // 对照原文随时能选、能换，引擎每次取最新的
+            get compareSource() {
+                return State.compareText;
             },
             // 既成事实账本在面板里随时能改，引擎每次取最新的
             get ledgerManual() {
@@ -2462,6 +2475,69 @@ onmessage = async (e) => {
         } catch (e) {
             toast(`读取失败：${e.message}`, 'error');
         }
+    }
+
+    // ============================================
+    // 对照原文（小说是中文译文时，另选外文原文校对）
+    // ============================================
+
+    async function onCompareFile(file) {
+        if (runningBlock('换对照原文')) return;
+        let text;
+        try {
+            text = /\.epub$/i.test(file.name) ? String((await parseEpubWithImages(await file.arrayBuffer())).text || '').replace(/^〔插图\d+〕$/gm, '') : await decodeTxt(file);
+        } catch (e) {
+            return toast(`读取失败：${e.message}`, 'error');
+        }
+        if (!text.trim()) return toast('文件是空的', 'warning');
+        State.compareText = text;
+        State.compareName = file.name;
+        log(`已读取对照原文 ${file.name}，${text.length} 字。之后每层会带上对应的原文章节，让 AI 对照着校对译文`);
+        afterCompareChange();
+    }
+
+    function clearCompare() {
+        if (!State.compareText) return;
+        if (runningBlock('清除对照原文')) return;
+        State.compareText = '';
+        State.compareName = '';
+        log('已清除对照原文，之后的层不再校对译文');
+        afterCompareChange();
+    }
+
+    /** 对照原文时一章不拆：没处理过就直接按整章重新分层；处理过的提示一下，已处理的层不动 */
+    function afterCompareChange() {
+        const e = State.engine;
+        const done = e ? e.results.filter((r) => r && r.status === 'done').length : 0;
+        if (State.text && !done) prepareLayers();
+        else {
+            if (done) toast(`已经处理了 ${done} 层，没有重新分层；后面的层会${State.compareText ? '带上原文校对' : '不再校对'}。想按整章重新分层，到设置「分层与清洗」点「按当前设置重新分层」`, 'info');
+            saveProgress();
+            renderAll();
+        }
+        const ci = State.compareText && State.engine ? State.engine.compareInfo() : null;
+        if (ci) {
+            log(`对照原文：原文 ${ci.sourceChapters} 章，对上 ${ci.pairs.length} 章${ci.onlySource.length ? `；原文多出 ${ci.onlySource.length} 章（${ci.onlySource.slice(0, 5).join('、')}${ci.onlySource.length > 5 ? ' 等' : ''}）` : ''}${ci.onlyTarget.length ? `；译文 ${ci.onlyTarget.length} 章没找到原文（${ci.onlyTarget.slice(0, 5).join('、')}${ci.onlyTarget.length > 5 ? ' 等' : ''}），这几章不校对` : ''}`);
+            if (ci.pairs.length < 2) toast('原文的章节几乎没认出来，在设置「翻译、标题与插图」里改「对照原文的章节标题规则」', 'warning');
+        }
+    }
+
+    /** 看每一章怎么对上的，借用「整理世界书」那个弹层显示 */
+    function openCompareView() {
+        if (!State.compareText) return toast('先导入对照原文', 'warning');
+        if (!State.engine) return toast('先选小说', 'warning');
+        const ci = State.engine.compareInfo();
+        if (!ci) return toast('还没分层', 'warning');
+        const odd = ci.pairs.filter((x) => x.odd).length;
+        const warn = [
+            ci.onlyTarget.length ? `<div class="nim-warn-line">⚠️ 译文这几章没找到原文，不校对：${esc(ci.onlyTarget.join('、'))}</div>` : '',
+            ci.onlySource.length ? `<div class="nim-warn-line">⚠️ 原文多出这几章：${esc(ci.onlySource.join('、'))}</div>` : '',
+            odd ? `<div class="nim-warn-line">⚠️ 标黄的 ${odd} 章字数比例和全书差很多，可能漏译了一大段，或者两边对错了章</div>` : '',
+        ].join('');
+        const rows = ci.pairs
+            .map((x) => `<div class="nim-cmp-row ${x.odd ? 'odd' : ''}"><span>${esc(x.source)}</span><span>${esc(x.target)}</span><span class="nim-muted">${x.sourceChars} → ${x.targetChars}</span></div>`)
+            .join('');
+        openWbt('对照原文的章节对齐', `<div class="nim-muted">原文 ${ci.sourceChapters} 章，译文 ${ci.chapters} 章，对上 ${ci.pairs.length} 章。左边原文、右边译文、最后是两边字数。对错了就到设置「翻译、标题与插图」改「对照原文的章节标题规则」，或到「分层与清洗」改章节标题正则。</div>${warn}<div class="nim-cmp-list">${rows}</div>`);
     }
 
     async function onGlossaryFile(file) {
@@ -4971,7 +5047,6 @@ onmessage = async (e) => {
         out.push({ text: '原文搜索、看原文', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('text') });
         out.push({ text: '搜改后正文、和原文对比（查哪层改了称呼）', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('out') });
         out.push({ text: '目录、空章', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('toc') });
-        out.push({ text: '译文校对（原文对照，查误译漏译、改译文）', kind: 'btn', where: '总览 › 其他工具', desc: '', action: () => openProofread() });
         out.push({ text: '搜大纲（剧情、人物、雷点、改写指令）', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('outline') });
         return out;
     }
@@ -6040,8 +6115,21 @@ onmessage = async (e) => {
             // 改动
             const failed = r.patchStats.failed || [];
             const failedPids = new Set(failed.map((f) => f.patch && f.patch.pid));
-            const patches = r.patchStats.rewritten ? [] : (r.parsed.patches || []).filter((x) => !failedPids.has(x.pid));
-            nChanges = patches.length + failed.length;
+            const failedSet = new Set(failed.map((f) => f.patch));
+            const allPatches = r.patchStats.rewritten ? [] : r.parsed.patches || [];
+            // 对照原文的校对改动单独列，能一条条撤销
+            const fixes = allPatches.map((x, k) => ({ x, k })).filter(({ x }) => x.fix && !failedSet.has(x) && !(failedPids.has(x.pid) && failed.some((f) => f.patch && f.patch.anchor === x.anchor && f.patch.text === x.text)));
+            const patches = allPatches.filter((x) => !x.fix && !failedPids.has(x.pid));
+            nChanges = patches.length + failed.length + fixes.length;
+            if (fixes.length) {
+                const live = fixes.filter(({ x }) => !x.reverted).length;
+                pChanges += `<div class="nim-sub">对照原文改的 ${fixes.length} 处${live < fixes.length ? `<span class="nim-muted">　撤销了 ${fixes.length - live} 处</span>` : ''}</div><div class="nim-muted">改错的点「撤销这条」换回原来的译文；撤销后还能用「撤销」按钮恢复。</div><div class="nim-chg-list">${fixes
+                    .map(({ x, k }) => {
+                        const was = x.op === 'replace' ? `<div class="nim-chg-where"><span class="nim-tag ${x.fix.type === '存疑句' ? 'blue' : x.fix.type === '不通顺' ? 'violet' : 'red'}">${esc(x.fix.type)}</span> 原来：<span class="nim-fix-old">${esc(x.anchor)}</span></div>` : `<div class="nim-chg-where"><span class="nim-tag orange">${esc(x.fix.type)}</span> 接在「${esc(String(x.anchor || '').slice(0, 40))}」后面补上</div>`;
+                        return `<div class="nim-chg ${x.reverted ? 'reverted' : ''}">${was}<div class="nim-chg-text">${esc(x.text)}</div>${x.fix.note ? `<div class="nim-muted">${esc(x.fix.note)}</div>` : ''}<div class="nim-row">${x.reverted ? '<span class="nim-muted">已撤销，正文里是原来的译文</span>' : `<button class="nim-btn sm ghost" data-revert-fix="${k}">撤销这条</button>`}</div></div>`;
+                    })
+                    .join('')}</div>`;
+            }
             if (r.patchStats.rewritten) pChanges += `<div class="nim-alert">这层是整层重新输出的（${r.patchStats.translated ? '翻译' : '剧情改写或整层模式'}），没有一条条的补丁。改了哪里看「正文」页的高亮${r.patchStats.addedChars ? `，比原文${r.patchStats.addedChars > 0 ? '多' : '少'} ${Math.abs(r.patchStats.addedChars)} 字` : ''}。</div>`;
             if (failed.length) {
                 const long = failed.filter((f) => /超过 \d+ 字/.test(f.reason)).length;
@@ -6367,6 +6455,19 @@ onmessage = async (e) => {
             b.onclick = () => {
                 if (!confirm('把这层「没放进去」的句子从列表里清掉？正文不变。')) return;
                 e.dropFailedPatches(i);
+                saveProgress();
+                renderAll();
+            };
+        });
+        document.querySelectorAll('[data-revert-fix]').forEach((b) => {
+            b.onclick = () => {
+                if (e.running) return toast('正在处理中，先暂停再改', 'warning');
+                try {
+                    e.revertFix(i, Number(b.dataset.revertFix));
+                } catch (err) {
+                    return toast(err.message, 'warning');
+                }
+                log(`第 ${i + 1} 层：撤销了一条校对改动`);
                 saveProgress();
                 renderAll();
             };
@@ -7409,7 +7510,7 @@ onmessage = async (e) => {
             if (State.fileName) c.push(['字数', fmtNum(State.text.length)]);
             if (e) c.push(['层数', e.layers.length]);
             if (st && st.chapterUnit) c.push(['标题', `第X${st.chapterUnit}`]);
-            if (st) c.push(['翻译', st.translate ? '整本翻译' : '不需要']);
+            if (st) c.push(['翻译', st.translate ? '整本翻译' : State.compareText ? '对照原文校对' : '不需要']);
             if (State.images.length) c.push(['插图', `${State.images.length} 张`]);
             if (st && st.cleanedLines + st.repeatedLines + st.inlineAds) c.push(['清掉广告 ›', `${st.cleanedLines + st.repeatedLines + st.inlineAds} 处`, 'link']);
             if (st && st.emptyChapters.length) c.push(['空章 ›', `${st.emptyChapters.length} 章`, 'warn link toc']);
@@ -7435,6 +7536,16 @@ onmessage = async (e) => {
         const gSeed = (State.seedGlossary || []).length;
         const facts = currentLedgerRows();
         setRes('nim-res-ledger', facts.length, facts.length ? `${facts.length} 条${State.ledgerManual.length ? `，手动 ${State.ledgerManual.length} 条` : ''}` : '剧情改写后自动记录，也可以手动加');
+        const ci = State.compareText && e ? e.compareInfo() : null;
+        setRes(
+            'nim-res-cmp',
+            !!State.compareText,
+            !State.compareText
+                ? '小说是外文的中文译文时，导入外文原文，每层对照原文改误译、漏译和（）里拿不准的句子'
+                : ci
+                  ? `${State.compareName}：对上 ${ci.pairs.length} 章${ci.onlyTarget.length ? `，${ci.onlyTarget.length} 章没有原文` : ''}${ci.pairs.some((x) => x.odd) ? `，${ci.pairs.filter((x) => x.odd).length} 章字数可疑` : ''}`
+                  : `${State.compareName}，${State.compareText.length} 字`,
+        );
         setRes('nim-res-gloss', gSeed || gNow, gNow || gSeed ? `${gSeed} 条初始${gNow > gSeed ? `，已积累到 ${gNow} 条` : ''}` : st && st.translate ? '会边翻译边积累' : '翻译外文小说时用');
     }
 
@@ -7691,12 +7802,9 @@ onmessage = async (e) => {
             '术语表',
             `<button id="nim-gloss-edit" class="nim-btn sm">查看和编辑</button><button id="nim-gloss-nt" class="nim-btn sm">从小说翻译读取</button><label class="nim-btn sm">导入<input type="file" id="nim-gloss-file" accept=".json,.txt" hidden></label><button id="nim-gloss-clear" class="nim-btn ghost sm">清除</button>`,
         )}
+        ${res('nim-res-cmp', '', '对照原文（校对译文）', `<label class="nim-btn sm">导入<input type="file" id="nim-cmp-file" accept=".txt,.epub" hidden></label><button id="nim-cmp-view" class="nim-btn sm">看章节对齐</button><button id="nim-cmp-clear" class="nim-btn ghost sm">清除</button>`)}
         ${res('nim-res-ledger', '', '和原文不同的事实', `<button id="nim-ledger-edit" class="nim-btn sm">查看和编辑</button>`)}
         ${res('nim-res-layer', '', '分层与清洗', `<button id="nim-cleanlog" class="nim-btn sm">查看清掉的内容</button><button class="nim-btn sm" data-goto="nim-sec-file">设置</button>`)}
-      </div>
-      <div class="nim-sub nim-sec-title">其他工具</div>
-      <div class="nim-res-list">
-        <div class="nim-res"><div class="nim-res-main"><div class="nim-res-title">译文校对（原文对照）</div><div class="nim-res-state">已经有中文译文？拿日文原文逐层核对，挑出误译、漏译、读不通和（）里拿不准的句子，确认后导出改好的译文</div></div><div class="nim-res-actions"><button id="nim-proof-open" class="nim-btn sm">打开</button></div></div>
       </div>
       <div id="nim-file-update" class="nim-row nim-file-update" hidden><span class="nim-muted">小说更新了？已处理的层不动，新增的章节接在后面</span><label class="nim-btn sm">导入完整新版本<input type="file" id="nim-file-new" accept=".txt,.epub" hidden></label><label class="nim-btn sm">只导入新章节<input type="file" id="nim-file-chap" accept=".txt,.epub" hidden></label></div>
     </section>
@@ -8072,6 +8180,13 @@ select.nim-input{appearance:auto;}
 .nim-dot.done{background:var(--ok);}.nim-dot.running{background:var(--accent2);animation:nimPulse 1s infinite;}.nim-dot.failed{background:var(--bad);}.nim-dot.review{background:var(--warn);}
 @keyframes nimPulse{50%{opacity:.35;}}
 .nim-more{padding:6px 10px;font-size:11px;color:var(--muted);text-align:center;}
+.nim-fix-old{text-decoration:line-through;opacity:.75;}
+.nim-chg.reverted{opacity:.55;}
+.nim-warn-line{font-size:12px;color:var(--warn);margin-top:6px;}
+.nim-cmp-list{display:flex;flex-direction:column;font-size:12px;}
+.nim-cmp-row{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;padding:5px 0;border-bottom:1px solid var(--line);}
+.nim-cmp-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-cmp-row.odd{color:var(--warn);}
 .nim-tag{font-size:10px;padding:1px 6px;border-radius:6px;background:var(--surface2);color:var(--muted);white-space:nowrap;}
 .nim-tag.red{background:rgba(240,100,100,.18);color:#ff9a9a;}.nim-tag.orange{background:rgba(242,180,65,.18);color:#ffcf75;}.nim-tag.blue{background:rgba(106,168,255,.18);color:#9cc5ff;}.nim-tag.violet{background:rgba(98,214,181,.18);color:#bdb3ff;}
 .nim-detail{padding:14px;max-height:620px;overflow-y:auto;}
@@ -8724,6 +8839,9 @@ button.nim-step:hover{background:var(--surface2);}
         onFile('nim-tpl2', onTemplateFile);
         onFile('nim-seed-wb', onWorldbookFile);
         onFile('nim-gloss-file', onGlossaryFile);
+        onFile('nim-cmp-file', onCompareFile);
+        on('nim-cmp-clear', 'click', clearCompare);
+        on('nim-cmp-view', 'click', openCompareView);
         onFile('nim-cfg-import', importConfig);
         onFile('nim-task-import', importTask);
         on('nim-prepare', 'click', prepareLayers);
@@ -8763,7 +8881,6 @@ button.nim-step:hover{background:var(--surface2);}
         on('nim-tpl-live2', 'click', templateFromPlugin);
         on('nim-gloss-nt', 'click', glossaryFromTranslator);
         on('nim-gloss-edit', 'click', openGlossary);
-        on('nim-proof-open', 'click', openProofread);
         on('nim-gloss-edit2', 'click', openGlossary);
         bindGlossaryEdit();
         on('nim-ledger-edit', 'click', openLedger);
@@ -9034,70 +9151,6 @@ button.nim-step:hover{background:var(--surface2);}
         );
     }
 
-    // ============================================
-    // 译文校对（proofreadUi.js）借用的东西
-    // ============================================
-
-    /** 主 API 或预扫描模型发一次请求（流式，网络错误自动重试），返回 {text, usage} */
-    async function hubChat(messages, { which = 'main', signal, maxTokens = 8000, onChunk } = {}) {
-        const s = State.settings;
-        const m = which === 'side' ? scanModelInfo() : { endpoint: s.apiEndpoint, key: s.apiKey, model: s.apiModel };
-        const h = { 'Content-Type': 'application/json' };
-        if (m.key) h.Authorization = `Bearer ${m.key}`;
-        const timeout = Number(s.apiTimeout) || 300000;
-        const kept = KeepAlive.acquire();
-        try {
-            let last;
-            // callSideAPIWith 自己会快速重试 3 次；网络整个断掉时再按退避等一等
-            for (let k = 0; k <= 3; k++) {
-                if (signal && signal.aborted) throw new Error('ABORTED');
-                try {
-                    return await callSideAPIWith(m, h, timeout, null, { signal, maxTokens, onChunk, messages });
-                } catch (e) {
-                    last = e;
-                    if (e.message === 'ABORTED' || e.retryable === false || k === 3) throw e;
-                    log(`译文校对：请求失败，${[5, 15, 30][k]} 秒后重试：${e.message}`);
-                    for (let t = 0; t < [5, 15, 30][k] && !(signal && signal.aborted); t++) await sleep(1000);
-                }
-            }
-            throw last;
-        } finally {
-            if (kept) KeepAlive.release();
-        }
-    }
-
-    const proofHub = {
-        esc,
-        toast,
-        log,
-        stamp,
-        decodeTxt,
-        parseEpub: (buf) => parseEpubWithImages(buf),
-        saveExport: (content, name, mime) => saveExport(content, name, mime),
-        kvGet,
-        kvPut,
-        chat: hubChat,
-        presetMessages: (prompt) => scanMessages(prompt, true),
-        glossary: () => currentGlossary(),
-        settings: () => State.settings,
-        modelName: (which) => (which === 'side' ? (State.settings.mapScanModel || '').trim() : State.settings.apiModel),
-        setLayerChars: (v) => {
-            State.settings.layerChars = v;
-            saveSettings();
-            fillFields();
-        },
-    };
-
-    async function openProofread() {
-        if (!window.NovelImporterProofreadUI) return toast('译文校对模块没加载，刷新页面再试', 'error');
-        try {
-            await window.NovelImporterProofreadUI.open(proofHub);
-        } catch (e) {
-            toast(`译文校对打开失败：${e.message}`, 'error');
-            console.error('[NovelImporter] 打开译文校对失败', e);
-        }
-    }
-
     async function open() {
         if ($('nim-modal')) return;
         if (!State.settings) loadSettings();
@@ -9140,5 +9193,5 @@ button.nim-step:hover{background:var(--surface2);}
         if (el) el.remove();
     }
 
-    window.NovelImporter = { open, close, switchTab, openProofread, _state: State, _renderAll: () => renderAll(), _bbiPromptHash: bbiPromptHash, _parseEpub: parseEpubWithImages };
+    window.NovelImporter = { open, close, switchTab, _state: State, _renderAll: () => renderAll(), _bbiPromptHash: bbiPromptHash, _parseEpub: parseEpubWithImages };
 })();

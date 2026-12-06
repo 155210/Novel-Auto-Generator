@@ -194,12 +194,11 @@ function bindEvents() {
             try {
                 toastr.info('正在加载小说导入改写模块...');
                 if (typeof window.EpubToTxt === 'undefined') await loadScript('epubToTxt.js').catch(() => {});
+                await loadScript('novelImporter/proofread.js');
                 await loadScript('novelImporter/core.js');
                 await loadScript('novelImporter/plotMap.js');
                 await loadScript('novelImporter/stBridge.js');
                 await loadScript('novelImporter/ui.js');
-                await loadScript('novelImporter/proofread.js');
-                await loadScript('novelImporter/proofreadUi.js');
             } catch (e) {
                 toastr.error('小说导入改写模块加载失败');
                 console.error('[NovelGen] 加载 novelImporter 失败:', e);

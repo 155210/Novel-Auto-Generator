@@ -1,11 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 
-// proofread.js 是浏览器端 IIFE，直接 eval 后取全局对象
-const src = readFileSync(new URL('../../novelImporter/proofread.js', import.meta.url), 'utf8');
-// eslint-disable-next-line no-eval
-(0, eval)(src);
+// proofread.js、core.js 是浏览器端 IIFE，直接 eval 后取全局对象（proofread.js 先加载）
+function load(file) {
+    const src = readFileSync(new URL(`../../novelImporter/${file}`, import.meta.url), 'utf8');
+    // eslint-disable-next-line no-eval
+    (0, eval)(src);
+}
+load('proofread.js');
+load('core.js');
 const P = globalThis.NovelImporterProofread;
+const C = globalThis.NovelImporterCore;
 
 const JA = [
     'プロローグ',
@@ -38,17 +43,16 @@ const ZH = [
     '　　森林很暗。',
 ].join('\n');
 
-function setup(target = 2000) {
+function setup() {
     const sl = P.normalizeLines(JA);
     const tl = P.normalizeLines(ZH);
     const sc = P.splitChapters(sl, P.DEFAULT_SOURCE_CHAPTER_REGEX);
     const tc = P.splitChapters(tl, P.DEFAULT_TARGET_CHAPTER_REGEX);
     const al = P.alignChapters(sc, tc);
-    const layers = P.buildLayers(al.pairs, sc, tc, target);
-    return { sl, tl, sc, tc, al, layers };
+    return { sl, tl, sc, tc, al };
 }
 
-describe('译文校对：章节', () => {
+describe('对照原文：章节对齐', () => {
     it('认出日文和中文的章节标题和章号', () => {
         expect(P.chapterKey('第1話　出会い')).toEqual({ num: 1 });
         expect(P.chapterKey('第十二话 森林')).toEqual({ num: 12 });
@@ -84,115 +88,90 @@ describe('译文校对：章节', () => {
     });
 });
 
-describe('译文校对：分层', () => {
-    it('多章拼一层，不在章中间切', () => {
-        const chap = (n, k) => ({ title: `第${n}话`, start: n * 10, end: n * 10 + 10, chars: k, key: { num: n } });
-        const src = [1, 2, 3, 4, 5, 6].map((n) => chap(n, 9000));
-        const tgt = [1, 2, 3, 4, 5, 6].map((n) => chap(n, 8000));
-        const al = P.alignChapters(src, tgt);
-        const layers = P.buildLayers(al.pairs, src, tgt, 20000);
-        // 8000+8000 = 16000，再加一章 24000 没超过 1.2 倍，到 2 万切
-        expect(layers.map((l) => [l.from, l.to])).toEqual([
-            [0, 2],
-            [3, 5],
-        ]);
+
+describe('对照原文：整章分层', () => {
+    const chap = (n, len) => [`第${n}话 标题`, ...Array.from({ length: len / 100 }, (_x, k) => `第${n}章第${k}段`.padEnd(100, '字'))];
+    it('只在章节标题处切，到字数附近看下一章长短上下浮动', () => {
+        const paras = [...chap(1, 8000), ...chap(2, 8000), ...chap(3, 8000), ...chap(4, 3000), ...chap(5, 8000)];
+        const layers = C.splitLayers(paras, { layerChars: 15000, chapterRegex: C.DEFAULT_CHAPTER_REGEX, wholeChapters: true });
+        for (const l of layers) expect(/^第\d+话/.test(l.paras[0].text)).toBe(true);
+        // 第1+2章 16000 到字数就切；第3章 8000 + 第4章 3000 = 11000 还不到，加第5章 19000 超出太多，提前切
+        expect(layers.map((l) => l.chapters.length)).toEqual([2, 2, 1]);
     });
 
-    it('一章超长单独成层，结尾太短的并进上一层', () => {
-        const chap = (n, k) => ({ title: `第${n}话`, start: n, end: n + 1, chars: k, key: { num: n } });
-        const src = [chap(1, 50000), chap(2, 15000), chap(3, 3000)];
-        const tgt = [chap(1, 50000), chap(2, 15000), chap(3, 3000)];
-        const al = P.alignChapters(src, tgt);
-        const layers = P.buildLayers(al.pairs, src, tgt, 20000);
-        expect(layers.map((l) => [l.from, l.to])).toEqual([
-            [0, 0],
-            [1, 2],
-        ]);
+    it('一章超长也不拆', () => {
+        const paras = [...chap(1, 40000), ...chap(2, 8000)];
+        const layers = C.splitLayers(paras, { layerChars: 15000, chapterRegex: C.DEFAULT_CHAPTER_REGEX, wholeChapters: true });
+        expect(layers[0].chapters).toEqual(['第1话 标题']);
     });
 });
 
-describe('译文校对：提示词、解析和替换', () => {
-    it('提示词带原文、编号的译文和括号里的存疑句', () => {
-        const { sl, tl, sc, tc, al, layers } = setup();
-        const content = P.layerContent(layers[0], al.pairs, sc, tc, sl, tl);
-        const prompt = P.buildPrompt(content, { glossary: [{ source: '俺', target: '我' }] });
+describe('对照原文：并进每层处理', () => {
+    const NOVEL = ['第1话　相遇', '“你是谁？”她问道。', '（她哭了。）', '雨一直下。', '第2话　启程', '两人离开了村子。'].join('\n');
+    const SOURCE = ['第1話　出会い', '「君は誰だ？」と俺は聞いた。', '彼女は笑った。', '雨が降り続いた。', '第2話　旅立ち', '二人は村を出た。'].join('\n');
+    const reply = (extra) =>
+        `<bt>标题</bt>\n<摘要>摘要</摘要>\n<补丁>\nP4 | 雨一直下。 | +雨声淅沥。\n</补丁>\n<校对>\n${extra}\n</校对>\n<改写判定>{"触发": false}</改写判定>\n<称呼></称呼>\n<世界书>{"角色": {"路长远": {"关键词": ["路长远"], "内容": "主角"}}}</世界书>\n<表格>{}</表格>`;
+    function makeEngine(fixes) {
+        const calls = [];
+        const engine = C.createEngine({
+            settings: { layerChars: 500, reviewMode: 'off', retries: 0, protagonistName: '路长远' },
+            compareSource: SOURCE,
+            callModel: async (messages, info) => {
+                calls.push({ messages, info });
+                return reply(info.layer === 0 ? fixes : '无');
+            },
+        });
+        engine.prepare(NOVEL);
+        return { engine, calls };
+    }
+
+    it('提示词带这层对应的原文章节、存疑句和 <校对> 格式，世界书和补丁照常', () => {
+        const { engine } = makeEngine('无');
+        const prompt = engine.buildRequestFor(0).prompt;
+        expect(prompt).toContain('<对照原文>');
         expect(prompt).toContain('「君は誰だ？」と俺は聞いた。');
-        expect(/T\d+ “你是谁？”她问道。/.test(prompt)).toBe(true);
         expect(prompt).toContain('（她哭了。）');
-        expect(prompt).toContain('俺 → 我');
-        expect(prompt).not.toContain('译者的话');
+        expect(prompt).toContain('<校对>');
+        expect(prompt).toContain('补丁规则');
+        expect(prompt).toContain('<世界书>');
+        // 第一层只带第1話，第2話在下一层
+        if (engine.layers.length > 1) expect(prompt).not.toContain('二人は村を出た');
+        const info = engine.compareInfo();
+        expect(info.pairs.length).toBe(2);
     });
 
-    it('解析回复、定位并替换，其余一个字不动', () => {
-        const { sl, tl, sc, tc, al, layers } = setup();
-        const content = P.layerContent(layers[0], al.pairs, sc, tc, sl, tl);
-        const nAsk = content.paras.find((p) => p.text.startsWith('“你是谁')).n;
-        const nDoubt = content.paras.find((p) => p.text.startsWith('（她哭')).n;
-        const raw = `好的，我来校对。
-<校对>
-@@ T${nAsk} | 误译
-原文：「君は誰だ？」と俺は聞いた。
-现译：“你是谁？”她问道。
-改为：“你是谁？”我问道。
-说明：问话的是「俺」，不是她
-@@ T${nDoubt} | 存疑句
-原文：彼女は笑った。
-现译：（她哭了。）
-改为：她笑了。
-说明：笑った是笑
-</校对>
-<新术语>
-彼女 → 她
-</新术语>`;
-        const r = P.parseReply(raw);
-        expect(r.ok).toBe(true);
-        expect(r.items).toHaveLength(2);
-        expect(r.items[1].type).toBe('存疑句');
-        expect(r.terms).toEqual([{ source: '彼女', target: '她', note: '' }]);
-        const items = r.items.map((it, id) => ({ ...it, id, status: 'ok', at: P.locate(it, content.paras, tl) }));
-        expect(items.every((it) => it.at)).toBe(true);
-        const out = P.applyItems(tl, items);
-        expect(out.applied).toBe(2);
-        expect(out.lines).toContain('“你是谁？”我问道。');
-        expect(out.lines).toContain('　　她笑了。'); // 缩进保留
-        expect(out.lines[0]).toBe(tl[0]);
-        expect(out.text.split('\n')).toHaveLength(tl.length);
+    it('校对改动和扩写补丁一起进楼层，可以单条撤销', async () => {
+        const { engine } = makeEngine(['P2 | “你是谁？”她问道。 | =“你是谁？”我问道。 // 误译：问话的是俺', 'P3 | （她哭了。） | =她笑了。 // 存疑句：笑った是笑'].join('\n'));
+        await engine.run();
+        const r = engine.results[0];
+        expect(r.status).toBe('done');
+        const body = r.finalParas.join('\n');
+        expect(body).toContain('“你是谁？”我问道。');
+        expect(body).toContain('她笑了。');
+        expect(body).not.toContain('（她哭了。）');
+        expect(body).toContain('雨一直下。雨声淅沥。');
+        const fixes = r.parsed.patches.map((p, k) => ({ p, k })).filter((x) => x.p.fix);
+        expect(fixes.map((x) => x.p.fix.type)).toEqual(['误译', '存疑句']);
+        const nr = engine.revertFix(0, fixes[1].k);
+        expect(nr.finalParas.join('\n')).toContain('（她哭了。）');
+        expect(nr.finalParas.join('\n')).toContain('我问道');
+        expect(nr.parsed.patches[fixes[1].k].reverted).toBe(true);
+        // 撤销可以退回
+        engine.undoLayer(0);
+        expect(engine.results[0].finalParas.join('\n')).toContain('她笑了。');
     });
 
-    it('AI 抄错标点时宽松找到，并把括号一起换掉', () => {
-        const lines = ['　　（她哭了。）后面还有'];
-        const paras = [{ n: 1, line: 0, text: lines[0].trim() }];
-        const at = P.locate({ n: 1, find: '(她哭了)' }, paras, lines);
-        expect(at).toBeTruthy();
-        expect(lines[0].substr(at.pos, at.len)).toBe('（她哭了。）');
+    it('没选原文时提示词和以前一样', () => {
+        const engine = C.createEngine({ settings: { layerChars: 500 }, callModel: async () => '' });
+        engine.prepare(NOVEL);
+        expect(engine.buildRequestFor(0).prompt).not.toContain('对照原文');
     });
 
-    it('没有问题时返回空，没有标签算失败', () => {
-        const r = P.parseReply('<校对>无</校对>');
-        expect(r.ok).toBe(true);
-        expect(r.items).toHaveLength(0);
-        expect(P.parseReply('抱歉，我无法处理').ok).toBe(false);
-    });
-
-    it('重叠的修改只用第一条，没采用的不换', () => {
-        const lines = ['abcdef'];
-        const items = [
-            { id: 1, status: 'ok', at: { line: 0, pos: 0, len: 3, orig: 'abc' }, replace: 'X' },
-            { id: 2, status: 'ok', at: { line: 0, pos: 2, len: 2, orig: 'cd' }, replace: 'Y' },
-            { id: 3, status: 'no', at: { line: 0, pos: 4, len: 2, orig: 'ef' }, replace: 'Z' },
-            { id: 4, status: 'ok', at: { line: 0, pos: 4, len: 2, orig: 'ef' }, replace: 'Q', edit: 'W' },
-        ];
-        const r = P.applyItems(lines, items);
-        expect(r.text).toBe('XdW');
-        expect(r.skipped.map((s) => s.id)).toEqual([2]);
-    });
-
-    it('术语合并不覆盖已有译名', () => {
-        const r = P.mergeGlossary([{ source: 'アリス', target: '爱丽丝' }], [
-            { source: 'アリス', target: '艾莉丝' },
-            { source: 'ボブ', target: '鲍勃' },
+    it('<校对> 行的类型和说明', () => {
+        const r = C.parseFixLines('P3 | 原句 | =新句 // 不通顺：读不懂\nP5 | 前一句 | +补译 // 漏了一句\n无');
+        expect(r.patches.map((p) => [p.op, p.fix.type])).toEqual([
+            ['replace', '不通顺'],
+            ['after', '漏译'],
         ]);
-        expect(r.list.map((t) => t.target)).toEqual(['爱丽丝', '鲍勃']);
-        expect(r.added).toHaveLength(1);
     });
 });
