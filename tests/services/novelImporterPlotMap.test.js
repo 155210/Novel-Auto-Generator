@@ -376,3 +376,38 @@ describe('复制全书原剧情', () => {
         expect(d.text).toContain('第2层：（没扫描）');
     });
 });
+
+describe('采用整体方案改写点：改方案后再采用会换掉旧版', () => {
+    const PMx = globalThis.NovelImporterPlotMap;
+    it('旧版写进去的指令和接回被撤掉，手写的和单独提议的留着', () => {
+        let p = PMx.normalizePlan({});
+        p = PMx.setLayerPlan(p, 2, { instruction: '我自己写的' });
+        p = PMx.bumpPlanGen(p);
+        p = PMx.adoptPoint(p, { layer: 2, change: '旧版：第三层换成雨天', resume: 4 }, { overall: true }).plan;
+        p = PMx.adoptPoint(p, { layer: 6, change: '旧版：第七层加一场比试' }, { overall: true }).plan;
+        p = PMx.adoptPoint(p, { layer: 8, change: '单独提议：第九层删掉配角' }).plan;
+        expect(PMx.layerPlan(p, 2).instruction).toBe('我自己写的\n旧版：第三层换成雨天');
+        expect(PMx.layerPlan(p, 4).resume).toBe(true);
+        p = PMx.bumpPlanGen(p);
+        const r = PMx.adoptPoint(p, { layer: 2, change: '新版：第三层换成雪天' }, { overall: true });
+        p = r.plan;
+        expect(PMx.layerPlan(p, 2).instruction).toBe('我自己写的\n新版：第三层换成雪天');
+        expect(PMx.layerPlan(p, 6).instruction).toBe('');
+        expect(PMx.layerPlan(p, 4).resume).toBe(false);
+        expect(PMx.layerPlan(p, 8).instruction).toBe('单独提议：第九层删掉配角');
+        expect(r.replaced.layers.join(',')).toBe('2,6');
+        // 同一版里再采用别的不会再撤
+        const r2 = PMx.adoptPoint(p, { layer: 6, change: '新版：第七层加一场比试' }, { overall: true });
+        expect(r2.replaced.layers).toHaveLength(0);
+        expect(PMx.layerPlan(r2.plan, 2).instruction).toBe('我自己写的\n新版：第三层换成雪天');
+    });
+    it('旧指令被手改过就不动，计进 kept', () => {
+        let p = PMx.bumpPlanGen(PMx.normalizePlan({}));
+        p = PMx.adoptPoint(p, { layer: 1, change: '旧版指令' }, { overall: true }).plan;
+        p = PMx.setLayerPlan(p, 1, { instruction: '旧版指令（我改过）'.replace('旧版指令', '旧版的指令') });
+        p = PMx.bumpPlanGen(p);
+        const r = PMx.adoptPoint(p, { layer: 1, change: '新版指令' }, { overall: true });
+        expect(r.replaced.kept).toBe(1);
+        expect(PMx.layerPlan(r.plan, 1).instruction).toBe('旧版的指令（我改过）\n新版指令');
+    });
+});

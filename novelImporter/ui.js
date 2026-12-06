@@ -3841,7 +3841,7 @@ onmessage = async (e) => {
                 ${ov.rounds && ov.rounds.length ? `<details class="nim-fold nim-subfold"><summary>已按你的意见改了 ${ov.rounds.length} 轮</summary><ol>${ov.rounds.map((f) => `<li>${esc(f)}</li>`).join('')}</ol></details>` : ''}
                 <div class="nim-field nim-mt"><label>对这个方案的意见（AI 按意见接着改）</label>
                   <textarea id="nim-map-overall-fb" class="nim-input nim-textarea" rows="3" placeholder="比如：沙耶香和主角的关系保留主仆，但要是她自愿的；第 3 层的改法太突兀，换个过渡">${esc(mapUi.overallFb || '')}</textarea>
-                  <div class="nim-row"><button class="nim-btn sm" data-map-act="overall-revise">按意见改方案</button><span class="nim-muted">改写点会换成新的一版</span></div></div>
+                  <div class="nim-row"><button class="nim-btn sm" data-map-act="overall-revise">按意见改方案</button><span class="nim-muted">改写点会换成新的一版；再采用时，上一版写进各层的改写指令会先撤掉</span></div></div>
               </div>`
             : '';
         const sg = plan.suggestions.length
@@ -4458,7 +4458,7 @@ onmessage = async (e) => {
             // 新设定没变就保持「已加进账本」；变了要重新加（加的时候会换掉旧的那几条）
             const sameFacts = ov && ov.applied && JSON.stringify(ov.facts) === JSON.stringify(r.facts);
             State.plan = {
-                ...State.plan,
+                ...PM.bumpPlanGen(State.plan),
                 overallReq: request,
                 overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (ov && ov.appliedFacts) || [] },
                 suggestions: r.points,
@@ -4498,18 +4498,35 @@ onmessage = async (e) => {
         toast(`加了 ${add.length} 条新设定进事实账本。正式处理时每层都会带上，原文和它冲突的地方会改写`, 'success');
     }
 
+    /** 采用时换掉了上一版方案写进去的指令，提示一句 */
+    function replacedNote(r) {
+        if (!r || (!r.layers.length && !r.kept)) return '';
+        const ls = r.layers.map((x) => x + 1);
+        const shown = ls.length > 6 ? `${ls.slice(0, 6).join('、')} 等 ${ls.length} 层` : ls.join('、');
+        return `${ls.length ? `；上一版方案写进第 ${shown} 层的改写指令已撤掉` : ''}${r.kept ? `；${r.kept} 条旧指令你手改过，没动，自己看一下有没有冲突` : ''}`;
+    }
+
+    /** 这条改写点是不是整体方案里的（是的话，换新一版方案时会被撤掉） */
+    function isOverallPoint(s) {
+        const ov = State.plan.overall;
+        if (!ov || !Array.isArray(ov.points)) return false;
+        const k = PM.pointKey(s);
+        return ov.points.some((x) => PM.pointKey(x) === k);
+    }
+
     function takeAllSuggestions() {
         const list = State.plan.suggestions || [];
         if (!list.length) return;
+        let first = null;
         for (const s of list) {
-            const lp = PM.layerPlan(State.plan, s.layer);
-            setPlanField(s.layer, { instruction: lp.instruction ? `${lp.instruction}\n${s.change}` : s.change });
-            if (s.resume !== null && s.resume !== undefined && s.resume >= s.layer) setPlanField(s.resume, { resume: true });
+            const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
+            State.plan = r.plan;
+            if (!first || (!first.layers.length && !first.kept)) first = r.replaced;
         }
         State.plan = { ...State.plan, suggestions: [] };
         savePlan();
         renderMap();
-        toast(`${list.length} 条改写点都写进了各层的改写指令`, 'success');
+        toast(`${list.length} 条改写点都写进了各层的改写指令${replacedNote(first)}`, 'success');
     }
 
     /** 「按意见改方案」旁边显示填了几层意见 */
@@ -4524,13 +4541,11 @@ onmessage = async (e) => {
     function takeSuggestion(k) {
         const s = State.plan.suggestions[k];
         if (!s) return;
-        const lp = PM.layerPlan(State.plan, s.layer);
-        setPlanField(s.layer, { instruction: lp.instruction ? `${lp.instruction}\n${s.change}` : s.change });
-        if (s.resume !== null && s.resume !== undefined && s.resume >= s.layer) setPlanField(s.resume, { resume: true });
-        State.plan = { ...State.plan, suggestions: State.plan.suggestions.filter((_, j) => j !== k) };
+        const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
+        State.plan = { ...r.plan, suggestions: r.plan.suggestions.filter((_, j) => j !== k) };
         savePlan();
         revealMapLayer(s.layer);
-        toast(`已写进第 ${s.layer + 1} 层的改写指令`, 'success');
+        toast(`已写进第 ${s.layer + 1} 层的改写指令${replacedNote(r.replaced)}`, 'success');
     }
 
     /** 从第 i 层到下一个标了接回的层（没有就只这一层）出新大纲 */
