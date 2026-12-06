@@ -4971,6 +4971,7 @@ onmessage = async (e) => {
         out.push({ text: '原文搜索、看原文', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('text') });
         out.push({ text: '搜改后正文、和原文对比（查哪层改了称呼）', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('out') });
         out.push({ text: '目录、空章', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('toc') });
+        out.push({ text: '译文校对（原文对照，查误译漏译、改译文）', kind: 'btn', where: '总览 › 其他工具', desc: '', action: () => openProofread() });
         out.push({ text: '搜大纲（剧情、人物、雷点、改写指令）', kind: 'btn', where: '右上角 🔍', desc: '', action: () => openFind('outline') });
         return out;
     }
@@ -7693,6 +7694,10 @@ onmessage = async (e) => {
         ${res('nim-res-ledger', '', '和原文不同的事实', `<button id="nim-ledger-edit" class="nim-btn sm">查看和编辑</button>`)}
         ${res('nim-res-layer', '', '分层与清洗', `<button id="nim-cleanlog" class="nim-btn sm">查看清掉的内容</button><button class="nim-btn sm" data-goto="nim-sec-file">设置</button>`)}
       </div>
+      <div class="nim-sub nim-sec-title">其他工具</div>
+      <div class="nim-res-list">
+        <div class="nim-res"><div class="nim-res-main"><div class="nim-res-title">译文校对（原文对照）</div><div class="nim-res-state">已经有中文译文？拿日文原文逐层核对，挑出误译、漏译、读不通和（）里拿不准的句子，确认后导出改好的译文</div></div><div class="nim-res-actions"><button id="nim-proof-open" class="nim-btn sm">打开</button></div></div>
+      </div>
       <div id="nim-file-update" class="nim-row nim-file-update" hidden><span class="nim-muted">小说更新了？已处理的层不动，新增的章节接在后面</span><label class="nim-btn sm">导入完整新版本<input type="file" id="nim-file-new" accept=".txt,.epub" hidden></label><label class="nim-btn sm">只导入新章节<input type="file" id="nim-file-chap" accept=".txt,.epub" hidden></label></div>
     </section>
 
@@ -8758,6 +8763,7 @@ button.nim-step:hover{background:var(--surface2);}
         on('nim-tpl-live2', 'click', templateFromPlugin);
         on('nim-gloss-nt', 'click', glossaryFromTranslator);
         on('nim-gloss-edit', 'click', openGlossary);
+        on('nim-proof-open', 'click', openProofread);
         on('nim-gloss-edit2', 'click', openGlossary);
         bindGlossaryEdit();
         on('nim-ledger-edit', 'click', openLedger);
@@ -9028,6 +9034,70 @@ button.nim-step:hover{background:var(--surface2);}
         );
     }
 
+    // ============================================
+    // 译文校对（proofreadUi.js）借用的东西
+    // ============================================
+
+    /** 主 API 或预扫描模型发一次请求（流式，网络错误自动重试），返回 {text, usage} */
+    async function hubChat(messages, { which = 'main', signal, maxTokens = 8000, onChunk } = {}) {
+        const s = State.settings;
+        const m = which === 'side' ? scanModelInfo() : { endpoint: s.apiEndpoint, key: s.apiKey, model: s.apiModel };
+        const h = { 'Content-Type': 'application/json' };
+        if (m.key) h.Authorization = `Bearer ${m.key}`;
+        const timeout = Number(s.apiTimeout) || 300000;
+        const kept = KeepAlive.acquire();
+        try {
+            let last;
+            // callSideAPIWith 自己会快速重试 3 次；网络整个断掉时再按退避等一等
+            for (let k = 0; k <= 3; k++) {
+                if (signal && signal.aborted) throw new Error('ABORTED');
+                try {
+                    return await callSideAPIWith(m, h, timeout, null, { signal, maxTokens, onChunk, messages });
+                } catch (e) {
+                    last = e;
+                    if (e.message === 'ABORTED' || e.retryable === false || k === 3) throw e;
+                    log(`译文校对：请求失败，${[5, 15, 30][k]} 秒后重试：${e.message}`);
+                    for (let t = 0; t < [5, 15, 30][k] && !(signal && signal.aborted); t++) await sleep(1000);
+                }
+            }
+            throw last;
+        } finally {
+            if (kept) KeepAlive.release();
+        }
+    }
+
+    const proofHub = {
+        esc,
+        toast,
+        log,
+        stamp,
+        decodeTxt,
+        parseEpub: (buf) => parseEpubWithImages(buf),
+        saveExport: (content, name, mime) => saveExport(content, name, mime),
+        kvGet,
+        kvPut,
+        chat: hubChat,
+        presetMessages: (prompt) => scanMessages(prompt, true),
+        glossary: () => currentGlossary(),
+        settings: () => State.settings,
+        modelName: (which) => (which === 'side' ? (State.settings.mapScanModel || '').trim() : State.settings.apiModel),
+        setLayerChars: (v) => {
+            State.settings.layerChars = v;
+            saveSettings();
+            fillFields();
+        },
+    };
+
+    async function openProofread() {
+        if (!window.NovelImporterProofreadUI) return toast('译文校对模块没加载，刷新页面再试', 'error');
+        try {
+            await window.NovelImporterProofreadUI.open(proofHub);
+        } catch (e) {
+            toast(`译文校对打开失败：${e.message}`, 'error');
+            console.error('[NovelImporter] 打开译文校对失败', e);
+        }
+    }
+
     async function open() {
         if ($('nim-modal')) return;
         if (!State.settings) loadSettings();
@@ -9070,5 +9140,5 @@ button.nim-step:hover{background:var(--surface2);}
         if (el) el.remove();
     }
 
-    window.NovelImporter = { open, close, switchTab, _state: State, _renderAll: () => renderAll(), _bbiPromptHash: bbiPromptHash, _parseEpub: parseEpubWithImages };
+    window.NovelImporter = { open, close, switchTab, openProofread, _state: State, _renderAll: () => renderAll(), _bbiPromptHash: bbiPromptHash, _parseEpub: parseEpubWithImages };
 })();
