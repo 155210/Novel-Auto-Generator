@@ -2518,8 +2518,25 @@ onmessage = async (e) => {
         const ci = State.compareText && State.engine ? State.engine.compareInfo() : null;
         if (ci) {
             log(`对照原文：原文 ${ci.sourceChapters} 章，对上 ${ci.pairs.length} 章${ci.onlySource.length ? `；原文多出 ${ci.onlySource.length} 章（${ci.onlySource.slice(0, 5).join('、')}${ci.onlySource.length > 5 ? ' 等' : ''}）` : ''}${ci.onlyTarget.length ? `；译文 ${ci.onlyTarget.length} 章没找到原文（${ci.onlyTarget.slice(0, 5).join('、')}${ci.onlyTarget.length > 5 ? ' 等' : ''}），这几章不校对` : ''}`);
-            if (ci.pairs.length < 2) toast('原文的章节几乎没认出来，在设置「翻译、标题与插图」里改「对照原文的章节标题规则」', 'warning');
+            const hint = chapterRuleHint(ci);
+            if (hint) {
+                log(`对照原文：${hint}`);
+                toast('章节没对齐好，点「看章节对齐」看原因', 'warning');
+            }
         }
+    }
+
+    /** 两边认出的章数差太多、或者有一章大得离谱：多半是章节标题规则没对上，告诉用户改哪里 */
+    function chapterRuleHint(ci) {
+        const big = ci.pairs.concat().sort((a, b) => b.targetChars - a.targetChars)[0];
+        const layerChars = Number(State.settings.layerChars) || 15000;
+        if (ci.chapters < ci.sourceChapters * 0.5)
+            return `译文只认出 ${ci.chapters} 章，原文 ${ci.sourceChapters} 章：译文的章节标题多半没认出来，到设置「分层与清洗」改「章节标题正则」（比如标题是「197. 标题」就要能认这种写法），改完点「按当前设置重新分层」`;
+        if (ci.sourceChapters < ci.chapters * 0.5)
+            return `原文只认出 ${ci.sourceChapters} 章，译文 ${ci.chapters} 章：原文的章节标题多半没认出来，到设置「翻译、标题与插图」改「对照原文的章节标题规则」`;
+        if (big && big.targetChars > layerChars * 3)
+            return `「${big.target}」这一章有 ${big.targetChars} 字，多半是后面的章节标题没认出来，到设置「分层与清洗」改「章节标题正则」`;
+        return '';
     }
 
     /** 看每一章怎么对上的，借用「整理世界书」那个弹层显示 */
@@ -2530,6 +2547,7 @@ onmessage = async (e) => {
         if (!ci) return toast('还没分层', 'warning');
         const odd = ci.pairs.filter((x) => x.odd).length;
         const warn = [
+            chapterRuleHint(ci) ? `<div class="nim-warn-line">⚠️ ${esc(chapterRuleHint(ci))}</div>` : '',
             ci.onlyTarget.length ? `<div class="nim-warn-line">⚠️ 译文这几章没找到原文，不校对：${esc(ci.onlyTarget.join('、'))}</div>` : '',
             ci.onlySource.length ? `<div class="nim-warn-line">⚠️ 原文多出这几章：${esc(ci.onlySource.join('、'))}</div>` : '',
             odd ? `<div class="nim-warn-line">⚠️ 标黄的 ${odd} 章字数比例和全书差很多，可能漏译了一大段，或者两边对错了章</div>` : '',

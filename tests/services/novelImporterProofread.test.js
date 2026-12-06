@@ -104,6 +104,12 @@ describe('对照原文：整章分层', () => {
         const layers = C.splitLayers(paras, { layerChars: 15000, chapterRegex: C.DEFAULT_CHAPTER_REGEX, wholeChapters: true });
         expect(layers[0].chapters).toEqual(['第1话 标题']);
     });
+
+    it('章节标题没认出来时不会出几十万字的一层，到 3 倍字数按段切', () => {
+        const paras = [...chap(1, 2000), ...Array.from({ length: 1000 }, (_x, k) => `没认出标题的正文${k}`.padEnd(100, '字'))];
+        const layers = C.splitLayers(paras, { layerChars: 15000, chapterRegex: C.DEFAULT_CHAPTER_REGEX, wholeChapters: true });
+        expect(Math.max(...layers.map((l) => l.chars))).toBeLessThan(15000 * 3.1);
+    });
 });
 
 describe('对照原文：并进每层处理', () => {
