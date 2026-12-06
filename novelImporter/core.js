@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.34';
+    const VERSION = '1.6.35';
 
     // ============================================
     // 默认配置
@@ -4096,27 +4096,7 @@ ${blocks}`;
                     continue;
                 }
                 await mergeUnseenEntries(i, st, parsed, r);
-                r.raw = raw;
-                r.parsed = parsed;
-                r.warnings = parsed.warnings;
-                const layer = E.layers[i];
-                const useRewrite = !!parsed.rewrittenText && (layer.translate || st.divergence.active || parsed.divergence.triggered || r.planRewrite);
-                if (useRewrite) {
-                    r.finalParas = ensureImageMarkers(layer.paras, splitParagraphs(parsed.rewrittenText));
-                    r.patchStats = { applied: 0, failed: [], addedChars: parsed.rewrittenText.length - layer.chars, rewritten: true, translated: !!layer.translate };
-                } else {
-                    // 主角名的几种写法：AI 引用原句当锚点时常把原名写成 {{user}} 或用户名，宽松比对时互相换着试
-                    r.patchNames = nameFormsOf(st, parsed);
-                    const ap = applyPatches(layer.paras, parsed.patches, { maxPatchChars: settings.maxPatchChars, nameForms: r.patchNames });
-                    r.finalParas = ap.paras;
-                    r.patchStats = { applied: ap.applied, failed: ap.failed, addedChars: ap.addedChars, moved: ap.moved, loose: ap.loose, rewritten: false };
-                }
-                Object.assign(r, settleChangeMarks(r));
-                const c = commit(st, i, r);
-                r.tableActions = c.out.tableActions;
-                r.tableLog = c.out.tableLog;
-                r.divergenceStart = c.out.divergenceStart;
-                r.inDivergence = c.out.inDivergence;
+                finishParsed(i, st, r, raw, parsed);
                 r.status = 'done';
                 // 这层用了多久（含重试、修格式），用来估算剩余时间
                 r.ms = Date.now() - startedAt;
@@ -4127,6 +4107,77 @@ ${blocks}`;
             r.error = String((lastErr && lastErr.message) || lastErr || '未知错误');
             emit('layer-failed', { index: i, error: r.error });
             return r;
+        }
+
+        /** 解析成功的回复落到这层：打补丁或整层替换、提交世界书和表格（不改 status） */
+        function finishParsed(i, st, r, raw, parsed) {
+            r.raw = raw;
+            r.parsed = parsed;
+            r.warnings = parsed.warnings;
+            const layer = E.layers[i];
+            const useRewrite = !!parsed.rewrittenText && (layer.translate || st.divergence.active || parsed.divergence.triggered || r.planRewrite);
+            if (useRewrite) {
+                r.finalParas = ensureImageMarkers(layer.paras, splitParagraphs(parsed.rewrittenText));
+                r.patchStats = { applied: 0, failed: [], addedChars: parsed.rewrittenText.length - layer.chars, rewritten: true, translated: !!layer.translate };
+            } else {
+                // 主角名的几种写法：AI 引用原句当锚点时常把原名写成 {{user}} 或用户名，宽松比对时互相换着试
+                r.patchNames = nameFormsOf(st, parsed);
+                const ap = applyPatches(layer.paras, parsed.patches, { maxPatchChars: settings.maxPatchChars, nameForms: r.patchNames });
+                r.finalParas = ap.paras;
+                r.patchStats = { applied: ap.applied, failed: ap.failed, addedChars: ap.addedChars, moved: ap.moved, loose: ap.loose, rewritten: false };
+            }
+            Object.assign(r, settleChangeMarks(r));
+            const c = commit(st, i, r);
+            r.tableActions = c.out.tableActions;
+            r.tableLog = c.out.tableLog;
+            r.divergenceStart = c.out.divergenceStart;
+            r.inDivergence = c.out.inDivergence;
+        }
+
+        /**
+         * 用「每次请求的原始输出」里第 k 次的正文请求结果当这层的结果（比如那次被误判失败了）。
+         * 重新解析一遍，还不行就报错；能用就和重 roll 一样换上，可以撤销，后面的层保留。
+         */
+        async function adoptCall(i, k) {
+            return runSingle(async () => {
+                const r0 = E.results[i];
+                const call = r0 && (r0.calls || [])[k];
+                if (!call || (call.purpose && call.purpose !== 'layer') || !call.raw) throw new Error('这次不是正文请求，或者没有输出');
+                const st = replay(i);
+                const layer = E.layers[i];
+                const popts = { translate: !!layer.translate, bodyTag: settings.bodyTag, sourceChars: layer.chars };
+                let parsed = parseLayerResponse(call.raw, popts);
+                if (!parsed.ok && parsed.jsonOnly) parsed = parseLayerResponse(call.raw, { ...popts, lenient: true });
+                if (!parsed.ok) throw new Error(`这次的输出还是不能用：${parsed.errors.join('；')}`);
+                const r = {
+                    status: 'running',
+                    attempts: r0.attempts,
+                    providedNames: r0.providedNames,
+                    askedBigSummary: r0.askedBigSummary,
+                    prompt: r0.prompt,
+                    request: call.request || r0.request,
+                    customPrompt: r0.customPrompt,
+                    planRewrite: r0.planRewrite,
+                    planResume: r0.planResume,
+                    calls: [...(r0.calls || [])],
+                    tokens: r0.tokens ? { ...r0.tokens } : undefined,
+                };
+                E.results[i] = r;
+                try {
+                    await mergeUnseenEntries(i, st, parsed, r);
+                    finishParsed(i, st, r, call.raw, parsed);
+                } catch (e) {
+                    r0.calls = r.calls;
+                    E.results[i] = r0;
+                    throw e;
+                }
+                r.status = 'done';
+                r.ms = r0.ms;
+                if (r0.status === 'done') pushUndo(r, r0, `用第 ${k + 1} 次输出`);
+                emit('layer-done', { index: i, result: r });
+                emit('run-end', { done: E.results.filter((x) => x && x.status === 'done').length, total: E.layers.length });
+                return r;
+            });
         }
 
         function shouldReview(r) {
@@ -5787,6 +5838,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
             previewReplaceInResults,
             setLayerNote,
             rerollLayer,
+            adoptCall,
             estimateRemaining,
             resetFrom,
             replay,

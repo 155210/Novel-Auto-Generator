@@ -1219,6 +1219,30 @@ describe('运行引擎', () => {
         expect(text.engine.renderFloors()[0].mes).toContain('{{user}}推门而入');
     });
 
+    it('用某次请求的原始输出当这层结果：重新解析、后面的层保留、能撤销', async () => {
+        const { engine } = makeEngine((layer) => normal(layer));
+        await engine.run();
+        const later = engine.results[2];
+        const old = engine.results[1];
+        const raw = normal(1).replace('摘要2', '摘要2-旧的那次');
+        old.calls.push({ purpose: 'layer', attempt: 0, raw, problem: '当时误判' });
+        const k = old.calls.length - 1;
+        const res = await engine.adoptCall(1, k);
+        expect(res.status).toBe('done');
+        expect(engine.results[1].parsed.summary).toBe('摘要2-旧的那次');
+        expect(engine.results[2]).toBe(later);
+        engine.undoLayer(1);
+        expect(engine.results[1].parsed.summary).toBe(old.parsed.summary);
+        engine.results[1].calls.push({ purpose: 'layer', attempt: 0, raw: '坏掉的回复' });
+        let msg = '';
+        try {
+            await engine.adoptCall(1, engine.results[1].calls.length - 1);
+        } catch (e) {
+            msg = e.message;
+        }
+        expect(msg.includes('还是不能用')).toBe(true);
+    });
+
     it('只重 roll 一层，后面的层保留；失败时放回旧结果', async () => {
         let fail = false;
         const { engine, calls } = makeEngine((layer, last, n) => (fail ? '坏掉的回复' : normal(layer).replace('摘要' + (layer + 1), `摘要${layer + 1}-${n}`)));
