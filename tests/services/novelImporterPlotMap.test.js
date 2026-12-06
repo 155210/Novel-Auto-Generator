@@ -411,3 +411,24 @@ describe('采用整体方案改写点：改方案后再采用会换掉旧版', (
         expect(PMx.layerPlan(r.plan, 1).instruction).toBe('旧版的指令（我改过）\n新版指令');
     });
 });
+
+describe('老版本采用的指令补记、清空改写指令', () => {
+    const PMx = globalThis.NovelImporterPlotMap;
+    it('改方案时把上一版还留在指令里的改写点补记上，下次采用撤掉', () => {
+        let p = PMx.normalizePlan({});
+        p = PMx.setLayerPlan(p, 3, { instruction: '手写的\n老版本采用的一条' });
+        p = PMx.bumpPlanGen(p, [{ layer: 3, change: '老版本采用的一条' }, { layer: 5, change: '没采用的' }]);
+        expect(p.adopted).toHaveLength(1);
+        const r = PMx.adoptPoint(p, { layer: 3, change: '新的一条' }, { overall: true });
+        expect(PMx.layerPlan(r.plan, 3).instruction).toBe('手写的\n新的一条');
+    });
+    it('清空所有层的改写指令，其他字段不动', () => {
+        let p = PMx.normalizePlan({});
+        p = PMx.setLayerPlan(p, 1, { instruction: 'a', resume: true });
+        p = PMx.setLayerPlan(p, 2, { instruction: 'b' });
+        const r = PMx.clearAllInstructions(p);
+        expect(r.count).toBe(2);
+        expect(PMx.layerPlan(r.plan, 1).instruction).toBe('');
+        expect(PMx.layerPlan(r.plan, 1).resume).toBe(true);
+    });
+});
