@@ -1775,6 +1775,19 @@ onmessage = async (e) => {
         return true;
     }
 
+    /**
+     * 重 roll、按要求改、带意见重做这些单层操作不经过「开始」：
+     * 刷新页面后 State.outputRules 是空的，不先读一遍酒馆世界书，输出要求就没发出去。
+     */
+    async function ensureOutputRules() {
+        if (!State.settings.stWorldEnabled) return;
+        try {
+            await refreshStWorlds();
+        } catch (e) {
+            toast(`读取酒馆世界书失败，这次没带输出要求：${e.message}`, 'error');
+        }
+    }
+
     function stop() {
         State.stopped = true;
         if (State.engine) State.engine.stop();
@@ -6419,10 +6432,12 @@ onmessage = async (e) => {
                 if (!(e.editing && e.editing.size)) State.stopped = false;
                 if (editMode) {
                     log(`按要求改第 ${i + 1} 层：${fb}`);
+                    await ensureOutputRules();
                     await runEdit(e.editLayer(i, fb, { keepLater }), i);
                     return;
                 }
                 log(`按要求重做第 ${i + 1} 层${keepLater ? '（保留后面的层）' : ''}：${fb}`);
+                await ensureOutputRules();
                 await runRedo(e.redoWithFeedback(i, fb, { keepLater }), i, '按要求重做');
             };
         const jsonBtn = $('nim-json-go');
@@ -6546,6 +6561,7 @@ onmessage = async (e) => {
                 collectFields();
                 State.stopped = false;
                 log(`用改过的提示词重做第 ${i + 1} 层${keepLater ? '（保留后面的层）' : ''}`);
+                await ensureOutputRules();
                 await runRedo(e.redoWithPrompt(i, p, { keepLater }), i, '用改过的提示词重做');
             };
         document.querySelectorAll('[data-copy-failed]').forEach((b) => {
@@ -6666,6 +6682,7 @@ onmessage = async (e) => {
                 collectFields();
                 State.stopped = false;
                 log(`只重 roll 第 ${i + 1} 层，后面的层保留`);
+                await ensureOutputRules();
                 await runRedo(e.rerollLayer(i, { keepLater: true }), i, '重 roll');
             };
         $('nim-rerun').onclick = () => {
@@ -6693,10 +6710,12 @@ onmessage = async (e) => {
                 State.stopped = false;
                 if (State.settings.feedbackEditMode !== 'full') {
                     log(`按意见改第 ${i + 1} 层：${fb}`);
+                    await ensureOutputRules();
                     await runEdit(e.rejectSmart(fb), i);
                     return;
                 }
                 log(`按意见重做第 ${i + 1} 层`);
+                await ensureOutputRules();
                 const job = e.reject(fb);
                 renderButtons();
                 try {
