@@ -730,6 +730,7 @@
             { key: 'extraBody', label: '额外请求参数（JSON，高级）', type: 'textarea', rows: 2, hint: '原样合并进请求体，比如 {"thinking": {"type": "enabled", "budget_tokens": 4000}}；具体写法看你的中转站支持什么，留空就不加' },
             { key: 'apiTimeout', label: '无响应超时（毫秒）', type: 'number' },
             { key: 'retries', label: '格式错误重试次数', type: 'number' },
+            { key: 'netRetries', label: '请求失败重试次数', type: 'number', hint: '断网、超时、传到一半断了时最多再试几次，0 = 不重试直接算失败。每次「格式错误重试」都会各自按这个数重试，所以一层最多请求（格式错误重试次数 + 1）×（这个数 + 1）次' },
             { key: 'layerDelayMin', label: '每层之间最少等几秒', type: 'number', hint: '处理完一层后随机等一会儿再发下一层，在最少和最多之间随机取；两个都填 0 就不等' },
             { key: 'layerDelayMax', label: '每层之间最多等几秒', type: 'number' },
             { key: 'keepAlive', label: '处理时保持后台运行', type: 'check', hint: '有请求在跑时放一段听不见的声音，切到别的 App 时页面不容易被暂停；不打断正在放的音乐。日志里会写「后台保活已启动」，页面被暂停过也会写暂停了多少秒' },
@@ -746,7 +747,7 @@
          aliasBlacklist aliasReplaceBy aliasAmbiguous customTags floorTagsBefore floorTags
          worldbookContextChars wbUpdateMode floorSummaryTemplate plotPosition plotDepth plotOrder plotAutoIncrement
          tableMessageTemplate tableRoles.singleRow tableRoles.appendOnly tableRoles.eventTable tableRoles.summaryTable tablePrompt tableContextRows tableContextAll
-         extraBody apiTimeout retries layerDelayMin layerDelayMax`.split(/\s+/),
+         extraBody apiTimeout retries netRetries layerDelayMin layerDelayMax`.split(/\s+/),
     );
     /** 选项少的下拉框做成一排按钮，一眼看到有哪几种 */
     const SEG_LABELS = {
@@ -1478,9 +1479,9 @@ onmessage = async (e) => {
     /** 给引擎用：网络错误自己退避重试，格式错误交给引擎重试 */
     async function callModel(messages, info) {
         let last;
-        // 传到一半才断的，前面那段已经花了 token：最多再试 3 次，免得一直出同样的错还一直花钱
-        let midStream = 0;
-        for (let k = 0; k <= NET_BACKOFF.length; k++) {
+        // 请求失败最多再试几次（设置里能改）；传到一半才断的前面那段已经花了 token，同样算在里面
+        const maxRetry = Math.max(0, Math.min(20, Math.floor(Number(State.settings.netRetries ?? 3)) || 0));
+        for (let k = 0; k <= maxRetry; k++) {
             if (State.stopped) throw new Error('ABORTED');
             try {
                 const meta = {};
@@ -1510,11 +1511,14 @@ onmessage = async (e) => {
                 return { text, usage: meta.usage, think: meta.think || '' };
             } catch (e) {
                 last = e;
-                if (!e.retryable || k === NET_BACKOFF.length) throw e;
-                if (e.midStream && ++midStream > 3) throw e;
-                log(`第 ${info.layer + 1} 层请求失败，${NET_BACKOFF[k]} 秒后重试：${e.message}`);
+                if (!e.retryable || k >= maxRetry) {
+                    if (e.retryable && maxRetry) log(`第 ${info.layer + 1} 层请求失败，已重试 ${maxRetry} 次，不再重试（「请求失败重试次数」可改）：${e.message}`);
+                    throw e;
+                }
+                const wait = NET_BACKOFF[Math.min(k, NET_BACKOFF.length - 1)];
+                log(`第 ${info.layer + 1} 层请求失败，${wait} 秒后重试（第 ${k + 1}/${maxRetry} 次）：${e.message}`);
                 // 等的时候每秒看一眼，点了停止马上停
-                for (let t = 0; t < NET_BACKOFF[k] && !State.stopped; t++) await sleep(1000);
+                for (let t = 0; t < wait && !State.stopped; t++) await sleep(1000);
             }
         }
         throw last;

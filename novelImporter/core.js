@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.35';
+    const VERSION = '1.6.36';
 
     // ============================================
     // 默认配置
@@ -303,6 +303,7 @@ P段号 |  | ++新段落          在该段之后另起一段
         // 运行
         concurrency: 1,
         retries: 2,
+        netRetries: 3, // 请求失败（断网、超时、传到一半断了）最多再试几次，0 = 不重试
         layerDelayMin: 0, // 每层之间随机等几秒：最少
         layerDelayMax: 0, // 最多；都是 0 就不等
     };
