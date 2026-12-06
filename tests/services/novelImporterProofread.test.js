@@ -181,3 +181,18 @@ describe('对照原文：并进每层处理', () => {
         ]);
     });
 });
+
+describe('整层正文里的占位行', () => {
+    const Cx = globalThis.NovelImporterCore;
+    it('认出占位行，不误伤正常括号旁白', () => {
+        const t = '他走进房间。\n（此段已被改写补丁替换）\n（她心想：今天真冷）\n【此处省略】\n（同原文，略）\n(小声)';
+        const r = Cx.findPlaceholderLines(t);
+        expect(r.join('|')).toBe('（此段已被改写补丁替换）|【此处省略】|（同原文，略）');
+    });
+    it('翻译层正文里有占位行算失败，要重写', () => {
+        const raw = '<bt>标题</bt><摘要>摘要</摘要><正文>\n第一段译文。\n（此段已被改写补丁替换）\n第三段译文。\n</正文>';
+        const r = Cx.parseLayerResponse(raw, { translate: true, bodyTag: '正文', sourceChars: 20 });
+        expect(r.ok).toBe(false);
+        expect(r.errors.some((e) => e.includes('占位文字'))).toBe(true);
+    });
+});
