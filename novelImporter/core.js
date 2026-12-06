@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.26';
+    const VERSION = '1.6.28';
 
     // ============================================
     // 默认配置
@@ -806,6 +806,8 @@ P段号 |  | ++新段落          在该段之后另起一段
             const title = isChapterTitle(text, regex);
             if (whole) {
                 if (title && (chars >= target || (chars >= target * 0.6 && chars + (chapLen[i] || 0) > target * 1.25))) push();
+                // 到 3 倍字数还没遇到章节标题：多半是章节标题没认出来，不能让一层几十万字，按段切开
+                else if (!title && chars >= target * 3) push();
             } else if (chars >= target) {
                 if (!align || title || chars >= target * 1.5) push();
             }

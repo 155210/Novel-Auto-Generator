@@ -2267,6 +2267,8 @@ onmessage = async (e) => {
         const images = [];
         const seen = new Map(); // zip 路径 -> id，同一张图多次出现只存一份
         const texts = [];
+        const toc = await readEpubToc(zip, opf, base, manifest, xml);
+        let tocAdded = 0;
         for (const ref of opf.querySelectorAll('spine itemref')) {
             const item = manifest[ref.getAttribute('idref')];
             if (!item || !/html/.test(item.type)) continue;
@@ -2297,6 +2299,7 @@ onmessage = async (e) => {
                 const host = el.tagName.toLowerCase() === 'image' && el.closest('svg') ? el.closest('svg') : el;
                 host.replaceWith(doc.createTextNode(marker));
             }
+            tocAdded += insertTocTitles(doc, toc.get(path));
             doc.querySelectorAll('br').forEach((el) => el.replaceWith('\n'));
             doc.querySelectorAll('p, div, h1, h2, h3, h4, h5, h6, li, tr, blockquote, section, article').forEach((el) => el.append('\n'));
             const text = (doc.body.textContent || '')
@@ -2306,7 +2309,74 @@ onmessage = async (e) => {
                 .trim();
             if (text) texts.push(text);
         }
-        return { title, text: texts.join('\n'), images };
+        return { title, text: texts.join('\n'), images, tocAdded };
+    }
+
+    /** 读 EPUB 目录（EPUB3 的 nav 或 EPUB2 的 toc.ncx）：zip 路径 -> [{ frag, title }] */
+    async function readEpubToc(zip, opf, base, manifest, xml) {
+        const map = new Map();
+        const add = (dir, href, label) => {
+            const title = String(label || '').replace(/\s+/g, ' ').trim();
+            if (!href || !title || /^(data|https?|mailto):/i.test(href)) return;
+            const path = resolvePath(dir, href);
+            const frag = href.includes('#') ? decodeURIComponent(href.slice(href.indexOf('#') + 1)) : '';
+            if (!map.has(path)) map.set(path, []);
+            const arr = map.get(path);
+            if (!arr.some((e) => e.frag === frag && e.title === title)) arr.push({ frag, title });
+        };
+        const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/') + 1) : '');
+        try {
+            const navItem = [...opf.querySelectorAll('manifest item')].find((it) => /(^|\s)nav(\s|$)/.test(it.getAttribute('properties') || ''));
+            if (navItem) {
+                const p = resolvePath(base, navItem.getAttribute('href'));
+                const f = zip.file(p);
+                if (f) {
+                    const doc = new DOMParser().parseFromString(await f.async('string'), 'text/html');
+                    const navs = [...doc.querySelectorAll('nav')];
+                    const tocNav = navs.find((n) => /toc/.test(n.getAttribute('epub:type') || n.getAttribute('type') || '')) || navs[0];
+                    if (tocNav) tocNav.querySelectorAll('a[href]').forEach((a) => add(dirOf(p), a.getAttribute('href'), a.textContent));
+                }
+            }
+            if (!map.size) {
+                const tocId = opf.querySelector('spine')?.getAttribute('toc');
+                const ncx = (tocId && manifest[tocId]) || Object.values(manifest).find((m) => /dtbncx/.test(m.type));
+                const p = ncx && resolvePath(base, ncx.href);
+                const f = p && zip.file(p);
+                if (f) {
+                    const doc = xml(await f.async('string'));
+                    [...doc.getElementsByTagName('navPoint')].forEach((np) => {
+                        const label = [...np.children].find((c) => c.localName === 'navLabel');
+                        const content = [...np.children].find((c) => c.localName === 'content');
+                        add(dirOf(p), content && content.getAttribute('src'), label && label.textContent);
+                    });
+                }
+            }
+        } catch (e) {
+            console.warn('[NovelImporter] 读 EPUB 目录失败', e);
+        }
+        return map;
+    }
+
+    /** 正文里没有目录标题时，把标题插到章节开头（或目录指向的锚点前），返回插了几个 */
+    function insertTocTitles(doc, entries) {
+        if (!entries || !entries.length || !doc.body) return 0;
+        const norm = (t) => String(t || '').replace(/[\s\u3000]+/g, '');
+        let n = 0;
+        for (const { frag, title } of entries) {
+            const key = norm(title);
+            if (!key) continue;
+            let at = frag ? doc.getElementById(frag) : null;
+            if (frag && !at) continue;
+            // 锚点本身或其后面一小段里已经有这个标题就不插
+            const head = at ? norm(at.textContent).slice(0, key.length + 40) : norm(doc.body.textContent).slice(0, key.length + 200);
+            if (head.includes(key)) continue;
+            const p = doc.createElement('p');
+            p.textContent = title;
+            if (at && at !== doc.body) at.parentNode.insertBefore(p, at);
+            else doc.body.insertBefore(p, doc.body.firstChild);
+            n += 1;
+        }
+        return n;
     }
 
     // ============================================
@@ -2325,6 +2395,7 @@ onmessage = async (e) => {
                 const r = await parseEpubWithImages(await file.arrayBuffer());
                 text = r.text;
                 images = r.images;
+                if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
             } else text = await decodeTxt(file);
         } catch (e) {
             setStatus('');
@@ -2361,6 +2432,7 @@ onmessage = async (e) => {
                 const r = await parseEpubWithImages(await file.arrayBuffer());
                 text = r.text;
                 images = r.images;
+                if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
             } else text = await decodeTxt(file);
         } catch (err) {
             setStatus('');
@@ -2485,7 +2557,11 @@ onmessage = async (e) => {
         if (runningBlock('换对照原文')) return;
         let text;
         try {
-            text = /\.epub$/i.test(file.name) ? String((await parseEpubWithImages(await file.arrayBuffer())).text || '').replace(/^〔插图\d+〕$/gm, '') : await decodeTxt(file);
+            if (/\.epub$/i.test(file.name)) {
+                const r = await parseEpubWithImages(await file.arrayBuffer());
+                text = String(r.text || '').replace(/^〔插图\d+〕$/gm, '');
+                if (r.tocAdded) toast(`原文 EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
+            } else text = await decodeTxt(file);
         } catch (e) {
             return toast(`读取失败：${e.message}`, 'error');
         }
@@ -2518,8 +2594,25 @@ onmessage = async (e) => {
         const ci = State.compareText && State.engine ? State.engine.compareInfo() : null;
         if (ci) {
             log(`对照原文：原文 ${ci.sourceChapters} 章，对上 ${ci.pairs.length} 章${ci.onlySource.length ? `；原文多出 ${ci.onlySource.length} 章（${ci.onlySource.slice(0, 5).join('、')}${ci.onlySource.length > 5 ? ' 等' : ''}）` : ''}${ci.onlyTarget.length ? `；译文 ${ci.onlyTarget.length} 章没找到原文（${ci.onlyTarget.slice(0, 5).join('、')}${ci.onlyTarget.length > 5 ? ' 等' : ''}），这几章不校对` : ''}`);
-            if (ci.pairs.length < 2) toast('原文的章节几乎没认出来，在设置「翻译、标题与插图」里改「对照原文的章节标题规则」', 'warning');
+            const hint = chapterRuleHint(ci);
+            if (hint) {
+                log(`对照原文：${hint}`);
+                toast('章节没对齐好，点「看章节对齐」看原因', 'warning');
+            }
         }
+    }
+
+    /** 两边认出的章数差太多、或者有一章大得离谱：多半是章节标题规则没对上，告诉用户改哪里 */
+    function chapterRuleHint(ci) {
+        const big = ci.pairs.concat().sort((a, b) => b.targetChars - a.targetChars)[0];
+        const layerChars = Number(State.settings.layerChars) || 15000;
+        if (ci.chapters < ci.sourceChapters * 0.5)
+            return `译文只认出 ${ci.chapters} 章，原文 ${ci.sourceChapters} 章：译文的章节标题多半没认出来，到设置「分层与清洗」改「章节标题正则」（比如标题是「197. 标题」就要能认这种写法），改完点「按当前设置重新分层」`;
+        if (ci.sourceChapters < ci.chapters * 0.5)
+            return `原文只认出 ${ci.sourceChapters} 章，译文 ${ci.chapters} 章：原文的章节标题多半没认出来，到设置「翻译、标题与插图」改「对照原文的章节标题规则」`;
+        if (big && big.targetChars > layerChars * 3)
+            return `「${big.target}」这一章有 ${big.targetChars} 字，多半是后面的章节标题没认出来，到设置「分层与清洗」改「章节标题正则」`;
+        return '';
     }
 
     /** 看每一章怎么对上的，借用「整理世界书」那个弹层显示 */
@@ -2530,6 +2623,7 @@ onmessage = async (e) => {
         if (!ci) return toast('还没分层', 'warning');
         const odd = ci.pairs.filter((x) => x.odd).length;
         const warn = [
+            chapterRuleHint(ci) ? `<div class="nim-warn-line">⚠️ ${esc(chapterRuleHint(ci))}</div>` : '',
             ci.onlyTarget.length ? `<div class="nim-warn-line">⚠️ 译文这几章没找到原文，不校对：${esc(ci.onlyTarget.join('、'))}</div>` : '',
             ci.onlySource.length ? `<div class="nim-warn-line">⚠️ 原文多出这几章：${esc(ci.onlySource.join('、'))}</div>` : '',
             odd ? `<div class="nim-warn-line">⚠️ 标黄的 ${odd} 章字数比例和全书差很多，可能漏译了一大段，或者两边对错了章</div>` : '',
