@@ -6076,7 +6076,10 @@ onmessage = async (e) => {
                     const state = c.error ? `<div class="nim-alert danger">请求失败：${esc(c.error)}</div>` : c.problem ? `<div class="nim-alert warn">${esc(c.problem)}</div>` : '';
                     const req = c.request ? `<details class="nim-fold"><summary>发出去的内容</summary><pre class="nim-pre">${esc(c.request.map((m) => `【${m.role}】\n${m.content}`).join('\n\n'))}</pre></details>` : '';
                     const th = c.think ? `<details class="nim-fold"><summary>思考（${String(c.think).length} 字）</summary><pre class="nim-pre">${esc(c.think)}</pre></details>` : '';
-                    return `<details class="nim-fold"><summary>${esc(head)}</summary>${state}${req}${th}<pre class="nim-pre">${esc(c.raw || '')}</pre></details>`;
+                    // 正文请求有输出、又不是这层现在用的那次：可以直接拿来用（比如那次被误判失败了）
+                    const canUse = c.purpose === 'layer' && !c.error && c.raw && c.raw !== r.raw && r.status === 'done';
+                    const use = canUse ? `<div class="nim-row"><button class="nim-btn sm" data-use-call="${k}">用这次的输出当这层结果</button><span class="nim-muted">会重新检查一遍；能撤销，后面的层保留</span></div>` : '';
+                    return `<details class="nim-fold"><summary>${esc(head)}</summary>${state}${use}${req}${th}<pre class="nim-pre">${esc(c.raw || '')}</pre></details>`;
                 })
                 .join('') +
             `</details>`
@@ -6564,6 +6567,24 @@ onmessage = async (e) => {
                 await ensureOutputRules();
                 await runRedo(e.redoWithPrompt(i, p, { keepLater }), i, '用改过的提示词重做');
             };
+        document.querySelectorAll('[data-use-call]').forEach((b) => {
+            b.onclick = async () => {
+                if (e.running) return toast('正在处理中，先暂停再换', 'warning');
+                const k = Number(b.dataset.useCall);
+                if (!confirm(`用第 ${k + 1} 次请求的输出当第 ${i + 1} 层的结果？现在的结果可以用「撤销」换回来。`)) return;
+                collectFields();
+                State.stopped = false;
+                try {
+                    await e.adoptCall(i, k);
+                    log(`第 ${i + 1} 层改用第 ${k + 1} 次请求的输出`);
+                    toast(`第 ${i + 1} 层已改用第 ${k + 1} 次的输出`, 'success');
+                } catch (err) {
+                    toast(err.message || String(err), 'error');
+                }
+                saveProgress();
+                renderAll();
+            };
+        });
         document.querySelectorAll('[data-copy-failed]').forEach((b) => {
             b.onclick = () => {
                 const cur = e.results[i];
