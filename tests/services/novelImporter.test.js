@@ -2630,7 +2630,7 @@ describe('从旧聊天搬柏宝绘插图', () => {
         expect(st[C.bbiHash(tagA)]).toEqual([entry('/user/images/a.png', 0)]);
         expect(st[C.bbiHash(book)]).toEqual([entry('/user/images/book2.png', 1)]);
         expect(st[C.bbiHash(tagB)]).toEqual([entry('/user/images/b.png', 2)]);
-        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, charFloors: 0, charOps: 0, charBase: false });
+        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false });
         expect(m.extra.novel_importer.layer).toBe(0);
     });
 
@@ -2639,9 +2639,12 @@ describe('从旧聊天搬柏宝绘插图', () => {
         const r = C.carryBbiImages(fresh, oldChat);
         expect(r.chat[1].mes).toBe(`<content>\n新甲。\n新乙。\n新丙。\n新丁。\n${tagC}\n</content>`);
         expect([r.stats.approx, r.stats.exact]).toEqual([1, 0]);
+        const a = r.stats.approxList[0];
+        expect([a.layer, a.oldBefore, a.oldAfter, a.newBefore, a.percent]).toEqual([1, '丁。', '', '新丁。', 100]);
         const off = C.carryBbiImages(fresh, oldChat, { changed: false });
         expect(off.chat[1]).toBe(fresh[1]);
         expect(off.stats.dropped).toBe(1);
+        expect(off.stats.droppedList[0].oldBefore).toBe('丁。');
     });
 
     it('旧聊天没有层号时按楼层顺序对；能读酒馆导出的 jsonl', () => {
