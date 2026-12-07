@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.37';
+    const VERSION = '1.6.38';
 
     // ============================================
     // 默认配置
@@ -2120,7 +2120,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             if (a.length > suf.length && a.endsWith(suf)) {
                 const base = a.slice(0, -suf.length);
                 // 「哥」「姐」这种只在前面确实是主角名字（或称呼）时才拆，免得「大哥」「表姐」被拆成「{{user}}哥」
-                if ((suf === '哥' || suf === '姐') && !(aliases || []).includes(base)) continue;
+                if ((suf === '哥' || suf === '姐') && base !== target && !(aliases || []).includes(base)) continue;
                 return target + suf;
             }
         }
@@ -2129,7 +2129,8 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
 
     /** 长的先换，避免「阿诺斯·沃勒迪戈」被「阿诺斯」先截掉一半 */
     function applyAliases(text, aliases, target, protect = []) {
-        const list = uniq(aliases || []).filter((a) => a !== target).sort((a, b) => b.length - a.length);
+        // 本身已经含着替换目标的称呼（「{{user}}哥」）不用再换：换了会把后面的字吞掉（「{{user}}哥哥」变「{{user}}哥」）
+        const list = uniq(aliases || []).filter((a) => a && a !== target && !a.includes(target)).sort((a, b) => b.length - a.length);
         if (!list.length || !target || !text) return text;
         // 别人的名字里正好含着主角的称呼（「张三丰」里有「张三」）：先把别人的名字整个保护起来，换完再放回去
         const guard = uniq(protect || [])

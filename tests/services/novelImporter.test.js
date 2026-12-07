@@ -233,6 +233,9 @@ describe('称呼替换', () => {
         expect(C.applyAliases('文雄君来了，文雄说。小文酱也在。', ['文雄', '文雄君', '小文酱'], '{{user}}')).toBe('{{user}}君来了，{{user}}说。{{user}}酱也在。');
         // 「哥」「姐」只在前面确实是主角名字时才拆
         expect(C.applyAliases('文雄哥和大哥', ['文雄', '文雄哥', '大哥'], '{{user}}')).toBe('{{user}}哥和{{user}}');
+        // 称呼里本身带着 {{user}}：不吞后面的字
+        expect(C.applyAliases('在{{user}}哥哥的房间，{{user}}哥来了', ['文雄', '{{user}}哥'], '{{user}}')).toBe('在{{user}}哥哥的房间，{{user}}哥来了');
+        expect(C.applyAliases('文雄哥哥来了', ['文雄', '文雄哥'], '{{user}}')).toBe('{{user}}哥哥来了');
     });
 
     it('长的称呼先替换', () => {
