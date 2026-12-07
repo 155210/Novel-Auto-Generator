@@ -2193,9 +2193,31 @@ onmessage = async (e) => {
             const r = C.carryBbiImages(out.chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false });
             const st = r.stats;
             carryInfo(st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图`);
+            Carry.lastStats = st;
+            const vb = $('nim-carry-view');
+            if (vb) {
+                vb.hidden = !(st.approx || st.dropped);
+                vb.textContent = `看按大概位置放的 ${st.approx} 个${st.dropped ? `、没搬的 ${st.dropped} 个` : ''}`;
+            }
         } catch (e) {
             carryInfo(`已读取「${Carry.label}」，处理结果还没好，导入时再搬：${e.message}`);
         }
+    }
+
+    /** 按大概位置放的插图：原来夹在哪两段之间，现在放在哪两段之间 */
+    function openCarryView() {
+        const st = Carry.lastStats;
+        if (!st || !(st.approxList.length || st.droppedList.length)) return toast('没有按大概位置放的插图', 'info');
+        const cut = (t) => esc(String(t || '').length > 60 ? `${String(t).slice(0, 60)}…` : String(t || ''));
+        const where = (x) => `${x.layer !== null ? `第 ${x.layer + 1} 层` : `第 ${x.floor + 1} 楼`}${x.images > 1 ? ` · ${x.images} 张` : ''}`;
+        const between = (a, b) => `<div class="nim-carry-q">${a ? `「${cut(a)}」` : '（这层开头）'}</div><div class="nim-carry-pin">🖼 插图</div><div class="nim-carry-q">${b ? `「${cut(b)}」` : '（这层结尾）'}</div>`;
+        const rows = st.approxList
+            .map((x) => `<div class="nim-carry-item"><div class="nim-sub">${where(x)} · 原来在这层约 ${x.percent}% 处</div><div class="nim-carry-cols"><div><div class="nim-muted">原来</div>${between(x.oldBefore, x.oldAfter)}</div><div><div class="nim-muted">现在</div>${between(x.newBefore, x.newAfter)}</div></div></div>`)
+            .join('');
+        const dropped = st.droppedList.length
+            ? `<div class="nim-sub nim-mt">没搬的 ${st.droppedList.length} 个（没勾「改过的段落也按大概位置搬」）</div>` + st.droppedList.map((x) => `<div class="nim-carry-item"><div class="nim-sub">${where(x)}</div>${between(x.oldBefore, x.oldAfter)}</div>`).join('')
+            : '';
+        openWbt('按大概位置放的柏宝绘插图', `<div class="nim-muted">这些插图原来前后的段落改过了，找不到原位置，按它在这层里的大概比例放。左边是原来夹在哪两段之间，右边是现在放的位置。不满意可以导入后在酒馆里用柏宝绘挪，或者取消勾选「改过的段落也按大概位置搬」不搬这些。</div>${rows}${dropped}`);
     }
 
     async function loadCarry() {
@@ -8079,7 +8101,7 @@ onmessage = async (e) => {
           <div class="nim-field"><label>旧角色卡</label><select id="nim-carry-char" class="nim-input"></select></div>
           <div class="nim-field"><label>旧聊天</label><select id="nim-carry-chat" class="nim-input"></select></div>
           <label class="nim-check"><input type="checkbox" id="nim-carry-changed" checked><span class="nim-switch"></span><span>改过的段落也按大概位置搬<span class="nim-hint">不勾就只搬能对上原段落的图，改过的地方之后自己重画</span></span></label>
-          <div class="nim-row"><button id="nim-carry-load" class="nim-btn sm">读取并预览</button><label class="nim-btn sm">从文件选 .jsonl<input type="file" id="nim-carry-file" accept=".jsonl,.json" hidden></label><button id="nim-carry-clear" class="nim-btn ghost sm">不搬了</button></div>
+          <div class="nim-row"><button id="nim-carry-load" class="nim-btn sm">读取并预览</button><label class="nim-btn sm">从文件选 .jsonl<input type="file" id="nim-carry-file" accept=".jsonl,.json" hidden></label><button id="nim-carry-clear" class="nim-btn ghost sm">不搬了</button><button id="nim-carry-view" class="nim-btn sm" hidden>看按大概位置放的</button></div>
           <div id="nim-carry-info" class="nim-muted"></div>
         </div>
       </details>
@@ -8347,6 +8369,10 @@ select.nim-input{appearance:auto;}
 .nim-chg.reverted{opacity:.55;}
 .nim-warn-line{font-size:12px;color:var(--warn);margin-top:6px;}
 .nim-cmp-list{display:flex;flex-direction:column;font-size:12px;}
+.nim-carry-item{border-top:1px solid var(--line2);padding:8px 0;}
+.nim-carry-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+.nim-carry-q{font-size:12px;opacity:.85;word-break:break-all;}
+.nim-carry-pin{font-size:12px;color:var(--accent2);margin:2px 0;}
 .nim-cmp-row{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;padding:5px 0;border-bottom:1px solid var(--line);}
 .nim-cmp-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .nim-cmp-row.odd{color:var(--warn);}
@@ -9280,6 +9306,7 @@ button.nim-step:hover{background:var(--surface2);}
         });
         on('nim-carry-char', 'change', fillCarryChats);
         on('nim-carry-load', 'click', loadCarry);
+        on('nim-carry-view', 'click', openCarryView);
         $('nim-view-wb')?.addEventListener('toggle', (ev) => ev.target.open && renderViewWorldbook());
         $('nim-view-tb')?.addEventListener('toggle', (ev) => ev.target.open && renderViewTables());
         on('nim-view-wb-q', 'input', renderViewWorldbook);
@@ -9290,6 +9317,8 @@ button.nim-step:hover{background:var(--surface2);}
         on('nim-carry-clear', 'click', () => {
             Carry.source = null;
             Carry.label = '';
+            Carry.lastStats = null;
+            if ($('nim-carry-view')) $('nim-carry-view').hidden = true;
             carryInfo('不搬插图');
         });
         on('nim-rebuild', 'click', rebuildOnly);

@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.36';
+    const VERSION = '1.6.37';
 
     // ============================================
     // 默认配置
@@ -3091,10 +3091,14 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const mySeq = seq++;
             if (BOOK_IMAGE_TAG_RE.test(tag.trim())) continue;
             const before = mes.slice(0, m.index).replace(BBI_TAG_RE, '').split('\n').filter((l) => carryNorm(l));
+            const after = mes.slice(m.index + tag.length).replace(BBI_TAG_RE, '').split('\n').filter((l) => carryNorm(l));
             const hash = bbiHash(tag);
             out.push({
                 tag,
                 hash,
+                // 给人看的：原来夹在哪两段中间
+                beforeText: before.length ? before[before.length - 1].trim() : '',
+                afterText: after.length ? after[0].trim() : '',
                 anchor: before.length ? carryNorm(before[before.length - 1]) : '',
                 ratio: before.length / totalLines,
                 entries: bbiEntriesOf(store, hash, mySeq),
@@ -3121,7 +3125,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             if (Number.isInteger(l) && !byLayer.has(l)) byLayer.set(l, m);
         }
         const useOrder = !byLayer.size;
-        const stats = { layers: 0, tags: 0, images: 0, exact: 0, approx: 0, dropped: 0 };
+        const stats = { layers: 0, tags: 0, images: 0, exact: 0, approx: 0, dropped: 0, approxList: [], droppedList: [] };
         let floorNo = 0;
         const chat = (newChat || []).map((msg) => {
             if (!isFloor(msg)) return msg;
@@ -3150,8 +3154,20 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                     const k = Math.min(textIdx.length - 1, Math.max(0, Math.round(s.ratio * textIdx.length) - 1));
                     at = Math.max(textIdx[k], last);
                     stats.approx++;
+                    const nextIdx = textIdx.find((x) => x > at);
+                    stats.approxList.push({
+                        layer: Number.isInteger(layer) ? layer : null,
+                        floor: myNo,
+                        images: s.entries.length,
+                        oldBefore: s.beforeText,
+                        oldAfter: s.afterText,
+                        newBefore: at >= 0 ? lines[at].trim() : '',
+                        newAfter: nextIdx !== undefined ? lines[nextIdx].trim() : '',
+                        percent: Math.round(s.ratio * 100),
+                    });
                 } else {
                     stats.dropped++;
+                    stats.droppedList.push({ layer: Number.isInteger(layer) ? layer : null, floor: myNo, images: s.entries.length, oldBefore: s.beforeText, oldAfter: s.afterText });
                     continue;
                 }
                 last = Math.max(last, at);
