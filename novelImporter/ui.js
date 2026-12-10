@@ -6364,13 +6364,15 @@ onmessage = async (e) => {
         const canFix = r && (r.status === 'done' || r.status === 'failed');
         const undoBtn0 = r && r.undo && r.undo.length ? `<button id="nim-undo-layer" class="nim-btn" title="退回到「${esc(r.undo[0].label || '')}」之前的样子，还能再退 ${r.undo.length - 1} 步">撤销${esc(r.undo[0].label ? `「${r.undo[0].label}」` : '')}</button>` : '';
         const rerollBtn0 = canFix ? '<button id="nim-reroll" class="nim-btn" title="同样的提示词再要一次，后面的层保留">重 roll</button>' : '';
+        // 只改几段时可以勾「带上原文」：翻译层本来就带，不显示
+        const srcBox = !fullMode && !e.layers[i].translate ? `<label class="nim-muted nim-dock-src"><input type="checkbox" id="nim-edit-src"${State.editWithSource ? ' checked' : ''}> 带上原文</label>` : '';
         let dock = '';
         if (reviewing)
             dock = `<div class="nim-dock-fb"><textarea id="nim-feedback" class="nim-input" rows="1" placeholder="哪里不满意？写给 AI"></textarea><button id="nim-reject" class="nim-btn">${fullMode ? '按意见重做' : '按意见改'}</button></div>
-               <div class="nim-dock-acts">${undoBtn0}${rerollBtn0}<button id="nim-accept" class="nim-btn primary nim-dock-main">可以，继续下一层</button></div>`;
+               <div class="nim-dock-acts">${undoBtn0}${rerollBtn0}${srcBox}<button id="nim-accept" class="nim-btn primary nim-dock-main">可以，继续下一层</button></div>`;
         else if (canFix)
             dock = `<div class="nim-dock-fb"><textarea id="nim-layer-fb" class="nim-input" rows="1" placeholder="想怎么改？写给 AI"></textarea><button id="nim-layer-fb-go" class="nim-btn primary">${fullMode ? '按要求重做' : '按要求改'}</button></div>
-               ${undoBtn0 || rerollBtn0 ? `<div class="nim-dock-acts">${undoBtn0}${rerollBtn0}<span class="nim-muted nim-dock-tip">${fullMode ? '会整层重新输出' : 'AI 只改要改的几段'}</span></div>` : ''}`;
+               ${undoBtn0 || rerollBtn0 || srcBox ? `<div class="nim-dock-acts">${undoBtn0}${rerollBtn0}${srcBox || `<span class="nim-muted nim-dock-tip">${fullMode ? '会整层重新输出' : 'AI 只改要改的几段'}</span>`}</div>` : ''}`;
         const st = layerState(r, i, e);
         const dtab = ['body', 'changes', 'wb', 'more'].includes(State.detailTab) ? State.detailTab : 'body';
         const tabBtn = (k, t, c) => `<button class="nim-dtab ${dtab === k ? 'on' : ''}" data-dtab="${k}">${t}${c ? ` <span class="nim-chip-n">${c}</span>` : ''}</button>`;
@@ -6465,7 +6467,7 @@ onmessage = async (e) => {
                 if (editMode) {
                     log(`按要求改第 ${i + 1} 层：${fb}`);
                     await ensureOutputRules();
-                    await runEdit(e.editLayer(i, fb, { keepLater }), i);
+                    await runEdit(e.editLayer(i, fb, { keepLater, withSource: !!State.editWithSource }), i);
                     return;
                 }
                 log(`按要求重做第 ${i + 1} 层${keepLater ? '（保留后面的层）' : ''}：${fb}`);
@@ -6693,6 +6695,8 @@ onmessage = async (e) => {
             saveProgress();
             renderAll();
         }
+        const srcChk = $('nim-edit-src');
+        if (srcChk) srcChk.onchange = () => (State.editWithSource = srcChk.checked);
         const keepBox = $('nim-keep-later');
         if (keepBox) keepBox.onchange = () => (State.keepLater = keepBox.checked);
         const meditBtn = $('nim-medit-save');
@@ -6761,7 +6765,7 @@ onmessage = async (e) => {
                 if (State.settings.feedbackEditMode !== 'full') {
                     log(`按意见改第 ${i + 1} 层：${fb}`);
                     await ensureOutputRules();
-                    await runEdit(e.rejectSmart(fb), i);
+                    await runEdit(e.rejectSmart(fb, { withSource: !!State.editWithSource }), i);
                     return;
                 }
                 log(`按意见重做第 ${i + 1} 层`);
@@ -8372,6 +8376,7 @@ select.nim-input{appearance:auto;}
 .nim-chg.reverted{opacity:.55;}
 .nim-warn-line{font-size:12px;color:var(--warn);margin-top:6px;}
 .nim-cmp-list{display:flex;flex-direction:column;font-size:12px;}
+.nim-dock-src{display:inline-flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap;}
 .nim-carry-item{border-top:1px solid var(--line2);padding:8px 0;}
 .nim-carry-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
 .nim-carry-q{font-size:12px;opacity:.85;word-break:break-all;}

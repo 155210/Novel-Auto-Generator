@@ -1686,6 +1686,7 @@ describe('运行引擎', () => {
         const req = calls[calls.length - 1];
         expect(req.info.purpose).toBe('edit');
         expect(req.messages.map((m) => m.content).join('\n')).toContain(`[E1] ${before[0]}`);
+        expect(req.messages.map((m) => m.content).join('\n')).not.toContain('本层原著原文');
         const after = engine.results[0].finalParas;
         expect(after.slice(0, 2)).toEqual(['改好的第一段。', '第二行也算新段。']);
         expect(after.slice(2)).toEqual(before.slice(2));
@@ -1695,6 +1696,10 @@ describe('运行引擎', () => {
         const mb = engine.markedBody(0);
         expect(mb).toContain('\uE000改好的第一段。\uE001');
         expect(mb).toContain('\uE000第二行也算新段。\uE001');
+
+        // 勾了「带上原文」：提示词里多一段原著原文
+        await engine.editLayer(0, '改回原文', { withSource: true });
+        expect(calls[calls.length - 1].messages.map((m) => m.content).join('\n')).toContain('本层原著原文');
 
         // AI 说要整层重做：退回整层重做
         editReply = '<整层重做>要整体换写法</整层重做>';
