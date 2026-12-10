@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.39';
+    const VERSION = '1.6.40';
 
     // ============================================
     // 默认配置
@@ -459,11 +459,13 @@ P段号 |  | ++新段落          在该段之后另起一段
 
     function splitBodyBlocks(text, bodyTag) {
         const extras = [];
-        const re = /^[ \t\uE000\uE001]*<([^<>\/\s][^<>\/]{0,40}?)>[\s\S]*?<\/\1>[ \t\uE000\uE001]*$/gm;
-        const body = String(text || '').replace(re, (m, tag) => {
+        const re = /^[ \t\uE000\uE001]*<([^<>\/\s][^<>\/]{0,40}?)>([\s\S]*?)<\/\1>[ \t\uE000\uE001]*$/gm;
+        const body = String(text || '').replace(re, (m, tag, inner) => {
             const name = String(tag).trim().toLowerCase();
             if (INLINE_TAGS.has(name)) return m;
-            if (!PROTOCOL_TAGS.has(name) && name !== String(bodyTag || '').toLowerCase()) extras.push(m.trim());
+            // AI 把正文本身包在 <正文>…</正文> 里（比如 <改写正文> 里又套了一层）：去掉标签、留下里面的正文，不能连正文一起删
+            if (name === String(bodyTag || '').toLowerCase()) return String(inner).replace(/^\n+|\n+$/g, '');
+            if (!PROTOCOL_TAGS.has(name)) extras.push(m.trim());
             return '';
         });
         return { body: body.replace(/\n{3,}/g, '\n\n'), extras };
