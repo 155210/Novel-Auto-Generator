@@ -229,3 +229,12 @@ describe('思考段里的标签不算正式输出', () => {
         expect(Cx.dropThinking('<think>x</think><bt>t</bt>')).toBe('<bt>t</bt>');
     });
 });
+
+describe('正文本身被 <正文> 标签包着', () => {
+    const Cx = globalThis.NovelImporterCore;
+    it('去掉标签、留下正文，其他标签块照旧挪出去', () => {
+        const r = Cx.splitBodyBlocks('<TimeFormat>\n早上\n</TimeFormat>\n<正文>\n第一段。\n第二段。\n</正文>', '正文');
+        expect(r.body.trim()).toBe('第一段。\n第二段。');
+        expect(r.extras.join('|')).toBe('<TimeFormat>\n早上\n</TimeFormat>');
+    });
+});
