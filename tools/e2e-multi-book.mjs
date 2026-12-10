@@ -222,12 +222,15 @@ try {
     );
     await page.reload();
 
-    // 1. 打开：老进度变成书架上的一本，只有一本所以直接进去
+    // 1. 打开：先到书架，老进度变成书架上的一本；点卡片进去
     await page.evaluate(() => window.NovelImporter.open());
-    await page.waitForSelector('#nim-modal');
+    await page.waitForSelector('#nim-shelf');
     let list = await page.evaluate(() => window.NovelImporter._hub.bookList().map((b) => b.name));
     check('老版本存的那一本搬到了书架上', list.length === 1 && list[0] === '甲书', JSON.stringify(list));
-    check('只有一本书时直接进这本书', await page.evaluate(() => window.NovelImporter._state.fileName === '甲书.txt'));
+    check('打开插件先到书架，上面有《甲书》的卡片', (await page.textContent('#nim-shelf-list')).includes('甲书'));
+    await page.click('#nim-shelf-list .nim-book .nim-book-name');
+    await page.waitForSelector('#nim-modal');
+    check('点卡片进这本书，标题是书名，左上角有「‹ 书架」', await page.evaluate(() => window.NovelImporter._state.fileName === '甲书.txt' && document.getElementById('nim-head-title').textContent === '甲书' && document.getElementById('nim-shelf-btn').textContent.includes('书架')));
 
     // 给每本书放同一份表格模板（测表格用）
     const setTemplate = () =>
@@ -297,7 +300,7 @@ try {
         const id = await page.evaluate((k) => window.NovelImporter._hub.bookList()[k % 3].id, k);
         await page.evaluate((id) => window.NovelImporter._hub.openBook(id), id);
         await page.waitForSelector('#nim-modal');
-        const view = await page.evaluate(() => ({ name: window.NovelImporter._state.fileName, info: document.getElementById('nim-info').textContent, stream: document.getElementById('nim-stream').textContent, layers: document.getElementById('nim-layers').textContent, log: document.getElementById('nim-log').textContent }));
+        const view = await page.evaluate(() => ({ name: window.NovelImporter._state.fileName, info: document.getElementById('nim-head-title').textContent, stream: document.getElementById('nim-stream').textContent, layers: document.getElementById('nim-layers').textContent, log: document.getElementById('nim-log').textContent }));
         const mark = view.name.replace('.txt', '');
         const others = MARKS.filter((m) => m !== mark);
         const all = view.info + view.stream + view.layers + view.log;
@@ -306,11 +309,26 @@ try {
         else check('切到《丙书》（还在排队）：实时输出是空的', view.stream === '', view.stream.slice(0, 120));
         await page.waitForTimeout(250);
         // 停留的这一会儿，后台的书一直在出字：再看一眼，界面有没有被别的书画上去
-        const again = await page.evaluate(() => document.getElementById('nim-info').textContent + document.getElementById('nim-stream').textContent + document.getElementById('nim-layers').textContent + document.getElementById('nim-log').textContent + document.getElementById('nim-status').textContent);
+        const again = await page.evaluate(() => document.getElementById('nim-head-title').textContent + document.getElementById('nim-stream').textContent + document.getElementById('nim-layers').textContent + document.getElementById('nim-log').textContent + document.getElementById('nim-status').textContent);
         check(`停在《${mark}》时，后台正在出字的书没有画到它的界面上`, !others.some((o) => again.includes(o)), again.slice(0, 200));
     }
 
+    // 点书名：菜单里列着三本书和各自的状态，点另一本就切过去
+    await page.click('#nim-book-switch');
+    const menu = await page.evaluate(() => ({ hidden: document.getElementById('nim-book-menu').hidden, text: document.getElementById('nim-book-menu').textContent }));
+    check('点书名弹出切书菜单，三本书和状态都在', !menu.hidden && MARKS.every((m) => menu.text.includes(m)) && menu.text.includes('处理中') && menu.text.includes('正在看'), menu.text);
+    await page.click('#nim-book-menu .nim-book-item:nth-child(1)');
+    await waitFor(page, () => window.NovelImporter._state.fileName === '甲书.txt' && document.getElementById('nim-head-title') && document.getElementById('nim-head-title').textContent === '甲书');
+    check('在菜单里点《甲书》就切过去', true);
+    await shot('书内-切书菜单前');
+    await page.click('#nim-book-switch');
+    await shot('书内-切书菜单');
+    await page.click('.nim-body');
+    check('点菜单外面收起菜单', await page.evaluate(() => document.getElementById('nim-book-menu').hidden));
+
     // 5. 放行《甲书》：它写完第 1 层停下等审阅，名额空出来，排队的《丙书》自动开始
+    await page.evaluate(() => window.NovelImporter._hub.openBook(window.NovelImporter._hub.bookList()[2].id)); // 屏幕上换成《丙书》，《甲书》在后台
+    await page.waitForSelector('#nim-modal');
     gate('丙书', true);
     gate('甲书', false);
     await waitStatus('甲书.txt', 's.reviewing === 0 && !s.running');

@@ -5117,12 +5117,12 @@ onmessage = async (e) => {
     /** 剧情地图的模型、并发、单价、雷点和模板：放在设置页 */
     function mapCfgCard() {
         const s = (key, label, type = 'text', hint = '', extra = '') =>
-            `<div class="nim-field"><label>${label}</label>${type === 'textarea' ? `<textarea class="nim-input nim-textarea" rows="3" data-map-set="${key}" ${extra}></textarea>` : `<input class="nim-input" type="${type}" data-map-set="${key}" ${extra}>`}${hint ? `<div class="nim-hint">${hint}</div>` : ''}</div>`;
+            `<div class="nim-field"><label>${label}${GLOBAL_KEY_SET.has(key) ? ' <span class="nim-shared-tag" title="所有小说共用，改了每本都生效">共用</span>' : ''}</label>${type === 'textarea' ? `<textarea class="nim-input nim-textarea" rows="3" data-map-set="${key}" ${extra}></textarea>` : `<input class="nim-input" type="${type}" data-map-set="${key}" ${extra}>`}${hint ? `<div class="nim-hint">${hint}</div>` : ''}</div>`;
         return card(
             'mapcfg',
             '剧情地图',
             '预扫描用的模型、并发、单价，雷点清单，改写指令模板',
-            `<div class="nim-field"><label>预扫描用的模型</label><select id="nim-map-model-sel" class="nim-input"></select><div class="nim-hint" id="nim-map-model-hint"></div>
+            `<div class="nim-field"><label>预扫描用的模型 <span class="nim-shared-tag" title="所有小说共用，改了每本都生效">共用</span></label><select id="nim-map-model-sel" class="nim-input"></select><div class="nim-hint" id="nim-map-model-hint"></div>
              <input id="nim-map-model-custom" class="nim-input nim-mt" type="text" data-map-set="mapScanModel" placeholder="手动填模型名" hidden></div>
            <details class="nim-fold nim-subfold"><summary>用另一个接口扫描（可选，一般不用填）</summary>
            ${s('mapScanEndpoint', '预扫描 API 地址', 'text', '留空用主 API 的地址')}
@@ -5137,7 +5137,7 @@ onmessage = async (e) => {
 
     function mapPanelHtml() {
         const s = (key, label, type = 'text', hint = '', extra = '') =>
-            `<div class="nim-field"><label>${label}</label>${type === 'textarea' ? `<textarea class="nim-input nim-textarea" rows="3" data-map-set="${key}" ${extra}></textarea>` : `<input class="nim-input" type="${type}" data-map-set="${key}" ${extra}>`}${hint ? `<div class="nim-hint">${hint}</div>` : ''}</div>`;
+            `<div class="nim-field"><label>${label}${GLOBAL_KEY_SET.has(key) ? ' <span class="nim-shared-tag" title="所有小说共用，改了每本都生效">共用</span>' : ''}</label>${type === 'textarea' ? `<textarea class="nim-input nim-textarea" rows="3" data-map-set="${key}" ${extra}></textarea>` : `<input class="nim-input" type="${type}" data-map-set="${key}" ${extra}>`}${hint ? `<div class="nim-hint">${hint}</div>` : ''}</div>`;
         return `
       <div id="nim-map-strip"></div>
       <details class="nim-card nim-map-tools" id="nim-sec-map-tools">
@@ -5555,6 +5555,7 @@ onmessage = async (e) => {
             if (others.some((b) => b.id === keep)) copySel.value = keep;
             copyRow.hidden = !others.length;
         }
+        if ($('nim-set-maxrun-n')) $('nim-set-maxrun-n').textContent = String(hub.maxRun());
         const d = defaultSettings();
         const lines = (v) => (Array.isArray(v) ? v : String(v || '').split('\n')).map((x) => String(x).trim()).filter(Boolean).length;
         const optText = (group, key) => {
@@ -5581,6 +5582,7 @@ onmessage = async (e) => {
             stwb: s.stWorldEnabled ? '开着：酒馆里开着的世界书会当作写作要求' : '没开',
             table: s.tablesEnabled ? `${tpl ? `${tpl.tables.length} 张表` : '还没导入模板'} · ${(s.tableRoles && s.tableRoles.summaryThreshold) || 0} 条事件做一次大总结` : '没开，不填表格',
             file: `每层 ${s.layerChars} 字 · 广告规则 ${lines(s.adPatterns)} 条 · 水印规则 ${lines(s.inlineAdPatterns)} 条`,
+            multi: `现在是 ${hub.maxRun()} 本`,
             mapcfg: `同时扫 ${s.mapConcurrency || 3} 层 · 雷点清单 ${lines(s.mapToxic) || '跟改写规则'}${lines(s.mapToxic) ? ' 条' : ''}`,
         };
         for (const [id, text] of Object.entries(sums)) {
@@ -6055,6 +6057,32 @@ onmessage = async (e) => {
         });
     }
 
+    /** 标题栏上写的：这本书的名字（还没选小说就写插件名） */
+    function headTitle() {
+        return State.fileName ? baseName() : '小说导入改写';
+    }
+
+    function closeBookMenu() {
+        const m = $('nim-book-menu');
+        if (m) m.hidden = true;
+    }
+
+    /** 点书名：列出书架上所有的书和它们现在的状态，点一本就切过去 */
+    function toggleBookMenu() {
+        const m = $('nim-book-menu');
+        if (!m || State.tab === 'settings') return;
+        if (!m.hidden) return closeBookMenu();
+        const books = hub.books();
+        m.innerHTML =
+            books
+                .map(
+                    (b) =>
+                        `<button type="button" class="nim-book-item ${b.id === ctx.id ? 'cur' : ''}" data-book="${esc(b.id)}"><span class="nim-book-item-name">${esc(b.name || '小说')}</span><span class="nim-book-tag ${b.cls}">${esc(b.id === ctx.id ? '正在看' : b.tag)}</span></button>`,
+                )
+                .join('') + `<button type="button" class="nim-book-item all" data-book-shelf="1">‹ 回书架（添加、删除、同时跑几本）</button>`;
+        m.hidden = false;
+    }
+
     function switchTab(name) {
         // 设置是从右上角进去的一页：记住从哪来，返回时回去
         if (name === 'settings' && State.tab !== 'settings') State.prevTab = State.tab;
@@ -6069,7 +6097,8 @@ onmessage = async (e) => {
         $('nim-modal').classList.toggle('on-export', name === 'export');
         $('nim-modal').classList.toggle('on-settings', name === 'settings');
         if ($('nim-head-back')) $('nim-head-back').hidden = name !== 'settings';
-        if ($('nim-head-title')) $('nim-head-title').textContent = '小说导入改写';
+        if ($('nim-head-title')) $('nim-head-title').textContent = headTitle();
+        closeBookMenu();
         if (name === 'settings') {
             renderSetHub();
             syncSettingsPage();
@@ -7949,7 +7978,9 @@ onmessage = async (e) => {
         const e = State.engine;
         const st = e ? e.stats : null;
         const head = $('nim-info');
-        if (head) head.textContent = State.fileName ? `${State.fileName} · ${fmtNum(State.text.length)} 字${e ? ` · ${e.layers.length} 层` : ''}` : '把小说一层层导入成角色卡、世界书和聊天';
+        if (head) head.textContent = State.fileName ? `${fmtNum(State.text.length)} 字${e ? ` · ${e.layers.length} 层` : ''}` : '把小说一层层导入成角色卡、世界书和聊天';
+        // 标题写这本书的名字（设置页的标题是「设置」或某一组的名字，不动它）
+        if ($('nim-head-title') && State.tab !== 'settings') $('nim-head-title').textContent = headTitle();
         const drop = $('nim-drop-text');
         if (drop) drop.textContent = !State.fileName ? '点这里选择小说，或把文件拖进来' : e && e.results.some((r) => r && r.status === 'done') ? '再加一本小说（这本不受影响）' : '换一本小说';
         const upd = $('nim-file-update');
@@ -8222,11 +8253,13 @@ onmessage = async (e) => {
 <div id="nim-modal" class="nim-overlay"><div class="nim-modal" role="dialog" aria-label="小说导入改写">
   <header class="nim-header">
     <button id="nim-head-back" class="nim-icon-btn nim-head-back" aria-label="返回" hidden>${ICONS.back}</button>
+    <button id="nim-shelf-btn" class="nim-shelf-back" title="回书架：所有小说">‹ 书架<span id="nim-shelf-badge" class="nim-badge" hidden></span></button>
     <div class="nim-brand">
-      <div class="nim-brand-text"><div class="nim-title"><span id="nim-head-title">小说导入改写</span> <span class="nim-ver">v${C.VERSION}</span></div><div id="nim-info" class="nim-subtitle"></div></div>
+      <div class="nim-brand-text"><div class="nim-title"><button type="button" id="nim-book-switch" class="nim-book-switch" title="切到别的小说" aria-haspopup="true"><span id="nim-head-title">小说导入改写</span><span class="nim-caret" aria-hidden="true">▾</span></button> <span class="nim-ver">v${C.VERSION}</span></div><div id="nim-info" class="nim-subtitle"></div></div>
     </div>
-    <div class="nim-head-actions"><button class="nim-icon-btn" data-find-open="text" title="搜索原文、目录、功能" aria-label="搜索"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></button><button id="nim-shelf-btn" class="nim-icon-btn nim-shelf-btn" title="书架：所有小说" aria-label="书架"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4v16M9.5 4v16M14 5.5l4.5 14"/><path d="M3 20h18"/></svg><span id="nim-shelf-badge" class="nim-badge" hidden></span></button><button id="nim-gear" class="nim-icon-btn" data-tab-go="settings" title="设置" aria-label="设置">${ICONS.gear}</button><button id="nim-close" class="nim-icon-btn" title="关闭" aria-label="关闭">✕</button></div>
+    <div class="nim-head-actions"><button class="nim-icon-btn" data-find-open="text" title="搜索原文、目录、功能" aria-label="搜索"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></button><button id="nim-gear" class="nim-icon-btn" data-tab-go="settings" title="设置" aria-label="设置">${ICONS.gear}</button><button id="nim-close" class="nim-icon-btn" title="关闭" aria-label="关闭">✕</button></div>
   </header>
+  <div id="nim-book-menu" class="nim-book-menu" hidden></div>
   <div id="nim-bg-strip" class="nim-bg-strip" hidden></div>
   <nav class="nim-tabs">${tabs
       .map(([k, n, ic, t]) => `<button class="nim-tab ${k === State.tab ? 'active' : ''}" data-tab="${k}"><span class="nim-tab-no">${n}</span><span class="nim-tab-ico">${ic}</span><span class="nim-tab-lbl">${t}</span>${k === 'run' ? '<span id="nim-run-badge" class="nim-badge" hidden>审阅</span>' : ''}</button>`)
@@ -8270,7 +8303,7 @@ onmessage = async (e) => {
       <div id="nim-set-results" class="nim-set-results" hidden></div>
       <div class="nim-set-tasks">
         <div class="nim-set-scope">
-          <div class="nim-muted">带<span class="nim-shared-tag">共用</span>标记的设置（接口、模型这些）改了所有小说都生效；其余设置只管现在这本，别的书不受影响。新加的小说先照最近保存的设置来。</div>
+          <div class="nim-muted">下面分两块：「所有小说共用」的改一次每本都生效；「只管这本」的换一本互不影响（里面个别带<span class="nim-shared-tag">共用</span>标记的除外）。新加的小说先照最近保存的设置来。</div>
           <div class="nim-row" id="nim-set-copy-row" hidden><select id="nim-set-copy-from" class="nim-input" aria-label="从哪本小说抄设置"></select><button type="button" id="nim-set-copy" class="nim-btn sm">把这本的设置抄过来</button></div>
         </div>
         <div class="nim-set-gtitle">我想……</div>
@@ -8285,7 +8318,7 @@ onmessage = async (e) => {
             .map(([want, where, id]) => `<button class="nim-task" data-goto="${id}"><span class="nim-task-want">${want}</span><span class="nim-muted">在「${where}」</span></button>`)
             .join('')}</div>
       </div>
-      <div class="nim-set-gtitle nim-set-alltitle"><span>全部设置</span><span class="nim-muted">每行写着现在的值</span></div>
+      <div class="nim-set-gtitle nim-set-alltitle nim-set-scope-shared"><span>所有小说共用</span><span class="nim-muted">改一次，每本都生效</span></div>
       <div class="nim-set-list">
       ${card(
           'api',
@@ -8298,7 +8331,32 @@ onmessage = async (e) => {
              <button id="nim-test" class="nim-btn sm">测试</button>
            </div>`,
       )}
-      ${card('preset', '酒馆预设', '导入后每个条目可以开关、拖动排序、编辑', presetHtml())}
+      ${card(
+          'multi',
+          '同时最多跑几本',
+          '超出的自动排队；等审阅、暂停的不占名额',
+          `<div class="nim-row" id="nim-set-maxrun"><span class="nim-muted nim-grow">几本小说同时一层层往下跑。本数多了同一个接口容易被限速。书架底部也能改。</span><div class="nim-stepper"><button type="button" class="nim-btn sm" data-maxrun="-1" aria-label="减少">−</button><b id="nim-set-maxrun-n"></b><button type="button" class="nim-btn sm" data-maxrun="1" aria-label="增加">+</button></div></div>`,
+      )}
+      ${card(
+          'cfg',
+          '导入导出配置、导出文件夹',
+          '配置的备份、导出文件夹、恢复默认提示词；这本书的任务进度也在这导出',
+          `<div class="nim-row">
+             <button id="nim-cfg-export" class="nim-btn sm">导出配置</button>
+             <label class="nim-btn sm">导入配置<input type="file" id="nim-cfg-import" accept=".json" hidden></label>
+             <button id="nim-cfg-reset" class="nim-btn ghost sm">恢复默认提示词</button>
+           </div>
+           <div class="nim-row"><span class="nim-muted nim-grow">导出文件夹：<span id="nim-exportdir-state"></span></span><button id="nim-exportdir-pick" class="nim-btn sm">选主文件夹</button><button id="nim-exportdir-clear" class="nim-btn ghost sm" hidden>改回浏览器下载</button></div>
+           <div class="nim-row" id="nim-exportdir-srv" hidden><input id="nim-exportdir-path" class="nim-input nim-grow" type="text" placeholder="/storage/emulated/0/Download/小说导出"><button id="nim-exportdir-save" class="nim-btn sm">保存</button></div>
+           <div class="nim-row">
+             <button id="nim-task-export" class="nim-btn sm">导出任务进度</button>
+             <label class="nim-btn sm">导入任务进度<input type="file" id="nim-task-import" accept=".json" hidden></label>
+           </div>`,
+      )}
+      </div>
+      <div class="nim-set-gtitle nim-set-alltitle nim-set-scope-book"><span>只管这本</span><span class="nim-muted">换一本互不影响</span></div>
+      <div class="nim-set-list">
+      ${card('preset', '酒馆预设', '导入后每个条目可以开关、拖动排序、编辑；预设方案库所有小说共用', presetHtml())}
       ${card('rewrite', '改写与剧情改写', '扩写比例、改写要求、剧情改写规则、审阅', f('rewrite') + '<div class="nim-row"><button id="nim-ledger-edit2" class="nim-btn sm">查看和编辑「和原文不同的事实」</button></div>' + resetAll('rewrite'))}
       ${card('alias', '主角与标签', '主角替换、词语替换、标题和正文标签', f('alias') + resetAll('alias'))}
       ${card('translate', '翻译、标题与插图', '外文翻译、术语表、标题格式、EPUB 插图', f('translate') + '<div class="nim-row"><button id="nim-gloss-edit2" class="nim-btn sm">查看和编辑术语表</button></div>' + resetAll('translate'))}
@@ -8312,22 +8370,6 @@ onmessage = async (e) => {
       )}
       ${card('file', '分层与清洗', '每层字数、章节识别、广告和水印规则', `${f('layer')}<div class="nim-row"><button id="nim-prepare" class="nim-btn">按当前设置重新分层</button><button id="nim-cleanlog2" class="nim-btn">查看清掉的内容</button></div>${resetAll('layer')}`)}
       ${mapCfgCard()}
-      ${card(
-          'cfg',
-          '导入导出配置',
-          '配置和任务进度的备份、导出文件夹、恢复默认提示词',
-          `<div class="nim-row">
-             <button id="nim-cfg-export" class="nim-btn sm">导出配置</button>
-             <label class="nim-btn sm">导入配置<input type="file" id="nim-cfg-import" accept=".json" hidden></label>
-             <button id="nim-cfg-reset" class="nim-btn ghost sm">恢复默认提示词</button>
-           </div>
-           <div class="nim-row"><span class="nim-muted nim-grow">导出文件夹：<span id="nim-exportdir-state"></span></span><button id="nim-exportdir-pick" class="nim-btn sm">选主文件夹</button><button id="nim-exportdir-clear" class="nim-btn ghost sm" hidden>改回浏览器下载</button></div>
-           <div class="nim-row" id="nim-exportdir-srv" hidden><input id="nim-exportdir-path" class="nim-input nim-grow" type="text" placeholder="/storage/emulated/0/Download/小说导出"><button id="nim-exportdir-save" class="nim-btn sm">保存</button></div>
-           <div class="nim-row">
-             <button id="nim-task-export" class="nim-btn sm">导出任务进度</button>
-             <label class="nim-btn sm">导入任务进度<input type="file" id="nim-task-import" accept=".json" hidden></label>
-           </div>`,
-      )}
       </div>
     </section>
 
@@ -8427,7 +8469,7 @@ onmessage = async (e) => {
     </div>
     <div class="nim-foot-actions">
       <button id="nim-start" class="nim-btn primary">开始</button>
-      <button id="nim-pause" class="nim-btn" title="当前这层写完后停下，让你审阅" aria-label="这层写完后暂停"><span class="nim-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg></span><span class="nim-lbl">这层后暂停</span></button>
+      <button id="nim-pause" class="nim-btn" title="暂停本书：当前这层写完后停下，让你审阅（别的书不受影响）" aria-label="暂停本书，这层写完后停下"><span class="nim-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg></span><span class="nim-lbl">暂停本书</span></button>
       <button id="nim-stop" class="nim-btn danger-ghost" title="停止" aria-label="停止"><span class="nim-ico"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></span><span class="nim-lbl">停止</span></button>
     </div>
   </footer>
@@ -8449,8 +8491,24 @@ onmessage = async (e) => {
 .nim-set-scope{display:flex;flex-direction:column;gap:8px;margin-bottom:14px;}
 .nim-set-scope .nim-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
 .nim-set-scope select{flex:1;min-width:160px;}
-.nim-shelf-btn{position:relative;}
-.nim-shelf-btn .nim-badge{position:absolute;top:2px;right:0;}
+.nim-shelf-back{position:relative;flex:none;min-height:40px;padding:0 12px;border-radius:10px;border:1px solid var(--line2);background:var(--surface);color:var(--accent);font:inherit;font-size:14px;font-weight:600;cursor:pointer;white-space:nowrap;}
+.nim-shelf-back .nim-badge{position:absolute;top:-6px;right:-6px;}
+#nim-modal.on-settings .nim-shelf-back,#nim-modal.on-settings .nim-caret{display:none;}
+.nim-modal .nim-title{display:flex;align-items:center;gap:6px;min-width:0;}
+.nim-modal .nim-brand-text{min-width:0;}
+.nim-book-switch{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;padding:0;border:0;background:transparent;color:inherit;font:inherit;font-weight:inherit;cursor:pointer;text-align:left;}
+.nim-book-switch #nim-head-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-caret{flex:none;font-size:12px;color:var(--muted);}
+.nim-book-menu{position:absolute;top:56px;left:12px;right:12px;max-width:420px;z-index:30;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:14px;border:1px solid var(--line2);background:var(--surface2);box-shadow:0 12px 36px rgba(0,0,0,.5);max-height:60%;overflow:auto;}
+.nim-book-menu[hidden]{display:none;}
+.nim-book-item{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px;padding:0 10px;border:0;border-radius:10px;background:transparent;color:var(--text);font:inherit;font-size:14px;cursor:pointer;text-align:left;}
+.nim-book-item:hover,.nim-book-item.cur{background:var(--surface);}
+.nim-book-item.all{color:var(--accent);border-top:1px solid var(--line);border-radius:0 0 10px 10px;}
+.nim-book-item-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-stepper{display:flex;align-items:center;gap:4px;flex:none;}
+.nim-stepper b{min-width:26px;text-align:center;font-size:15px;}
+.nim-set-scope-shared>span:first-child{color:var(--accent);}
+.nim-set-scope-book>span:first-child{color:var(--warn);}
 .nim-bg-strip{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 14px;border-bottom:1px solid var(--line2);font-size:12px;}
 .nim-bg-strip[hidden]{display:none;}
 .nim-bg-chip{min-height:32px;padding:0 10px;border-radius:10px;border:1px solid var(--line2);background:transparent;color:inherit;font-size:12px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
@@ -9290,6 +9348,26 @@ button.nim-step:hover{background:var(--surface2);}
             });
         on('nim-close', 'click', () => hub.close());
         on('nim-shelf-btn', 'click', () => hub.showShelf());
+        on('nim-book-switch', 'click', (ev) => {
+            ev.stopPropagation();
+            toggleBookMenu();
+        });
+        on('nim-book-menu', 'click', (ev) => {
+            ev.stopPropagation();
+            const b = ev.target.closest('[data-book]');
+            if (ev.target.closest('[data-book-shelf]')) return hub.showShelf();
+            if (!b) return;
+            closeBookMenu();
+            if (b.dataset.book !== ctx.id) hub.openBook(b.dataset.book);
+        });
+        // 点菜单外面的任何地方：收起菜单
+        on('nim-modal', 'click', closeBookMenu);
+        on('nim-set-maxrun', 'click', (ev) => {
+            const b = ev.target.closest('[data-maxrun]');
+            if (!b) return;
+            hub.setMaxRun(hub.maxRun() + Number(b.dataset.maxrun));
+            renderSetHub();
+        });
         on('nim-bg-strip', 'click', (ev) => {
             const b = ev.target.closest('[data-book]');
             if (b) hub.openBook(b.dataset.book);
@@ -9931,6 +10009,14 @@ button.nim-step:hover{background:var(--surface2);}
         showShelf: () => showShelf(),
         close: () => closeAll(),
         otherBooks: (id) => bookList().filter((b) => b.id !== id).map((b) => ({ id: b.id, name: b.name })),
+        /** 书名菜单用：每本书的名字和现在的状态 */
+        books: () =>
+            bookList().map((b) => {
+                const [cls, tag] = bookTag(b);
+                return { id: b.id, name: b.name, cls, tag };
+            }),
+        maxRun: () => maxRun(),
+        setMaxRun: (n) => setMaxRun(n),
         /** 另一本书的设置（抄设置用）：打开着就取现在的，否则读它存着的 */
         async bookSettings(id) {
             const inst = Hub.instances.get(id);
@@ -10229,11 +10315,11 @@ button.nim-step:hover{background:var(--surface2);}
             if (isReview) review += 1;
             if (!isReview && !b.busy) continue;
             const [cls, tag] = bookTag(b);
-            const text = b.running && b.total ? `${b.done}/${b.total} 层` : tag;
+            const text = b.running && b.total ? `第 ${b.done}/${b.total} 层` : tag;
             chips.push(`<button type="button" class="nim-bg-chip ${cls}" data-book="${hEsc(b.id)}" title="切到这本">${hEsc(b.name || '小说')} · ${hEsc(text)}</button>`);
         }
         strip.hidden = !chips.length;
-        const html = chips.length ? `<span class="nim-muted">后台：</span>${chips.join('')}` : '';
+        const html = chips.length ? `<span class="nim-muted">后台还有 ${chips.length} 本在进行，点一下切过去</span>${chips.join('')}` : '';
         if (strip.innerHTML !== html) strip.innerHTML = html;
         if (badge) {
             badge.hidden = !review;
@@ -10255,10 +10341,7 @@ button.nim-step:hover{background:var(--surface2);}
         await init();
         if (Hub.lastView === 'book' && Hub.lastBookId && Hub.instances.has(Hub.lastBookId)) return openBook(Hub.lastBookId);
         if (Hub.lastView === 'shelf') return showShelf();
-        // 这次打开页面后第一次进来：没有书就直接是一本空书，只有一本就直接进去，两本以上先到书架
-        const ids = bookList().map((b) => b.id);
-        if (!ids.length) return openBook(draftInstance().id);
-        if (ids.length === 1) return openBook(ids[0]);
+        // 这次打开页面后第一次进来：先到书架（一本书都没有时也是，书架上点「添加小说」）
         return showShelf();
     }
 
