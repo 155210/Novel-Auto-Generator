@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.26';
+    const VERSION = '1.6.39';
 
     // ============================================
     // 默认配置
@@ -193,6 +193,10 @@ P段号 |  | ++新段落          在该段之后另起一段
         // 分层
         layerChars: 15000,
         alignToChapter: true,
+        // 对照原文校对：小说是中文译文、另选了外文原文时用
+        compareRegex: '', // 原文的章节标题规则，空 = 默认（第1話、プロローグ……）
+        compareFluency: true, // 也改读不通的句子
+        compareDoubt: true, // 重点核对（）括起来的存疑句
         chapterRegex: DEFAULT_CHAPTER_REGEX,
         adPatterns: DEFAULT_AD_PATTERNS.slice(),
         keepSeparatorLines: false, // 保留「=====」这类分隔线（不按广告行删）
@@ -299,6 +303,7 @@ P段号 |  | ++新段落          在该段之后另起一段
         // 运行
         concurrency: 1,
         retries: 2,
+        netRetries: 3, // 请求失败（断网、超时、传到一半断了）最多再试几次，0 = 不重试
         layerDelayMin: 0, // 每层之间随机等几秒：最少
         layerDelayMax: 0, // 最多；都是 0 就不等
     };
@@ -779,6 +784,17 @@ P段号 |  | ++新段落          在该段之后另起一段
         const layers = [];
         let cur = [];
         let chars = 0;
+        // wholeChapters（对照原文校对时）：只在章节标题处切，一章不拆；到字数附近时看下一章有多长，
+        // 加上它会超出太多就提前切，所以每层字数上下浮动
+        const whole = !!opts.wholeChapters && !!regex;
+        const chapLen = [];
+        if (whole) {
+            let start = -1;
+            paragraphs.forEach((text, i) => {
+                if (isChapterTitle(text, regex)) start = i;
+                if (start >= 0) chapLen[start] = (chapLen[start] || 0) + text.length;
+            });
+        }
         const push = () => {
             if (!cur.length) return;
             const chapters = cur.filter((p) => isChapterTitle(p.text, regex)).map((p) => p.text);
@@ -789,7 +805,11 @@ P段号 |  | ++新段落          在该段之后另起一段
         paragraphs.forEach((text, i) => {
             const para = { id: i + 1, text };
             const title = isChapterTitle(text, regex);
-            if (chars >= target) {
+            if (whole) {
+                if (title && (chars >= target || (chars >= target * 0.6 && chars + (chapLen[i] || 0) > target * 1.25))) push();
+                // 到 3 倍字数还没遇到章节标题：多半是章节标题没认出来，不能让一层几十万字，按段切开
+                else if (!title && chars >= target * 3) push();
+            } else if (chars >= target) {
                 if (!align || title || chars >= target * 1.5) push();
             }
             cur.push(para);
@@ -797,7 +817,7 @@ P段号 |  | ++新段落          在该段之后另起一段
         });
         push();
         // 结尾剩下太短的一截并进上一层，免得最后一层只有几百字
-        if (layers.length > 1 && layers[layers.length - 1].chars < target * 0.3) {
+        if (layers.length > 1 && layers[layers.length - 1].chars < target * 0.3 && (!whole || layers[layers.length - 2].chars + layers[layers.length - 1].chars <= target * 1.5)) {
             const tail = layers.pop();
             const last = layers[layers.length - 1];
             last.paras = last.paras.concat(tail.paras);
@@ -1143,7 +1163,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
     }
 
     function parseEditResponse(reply) {
-        const text = String(reply || '');
+        const text = dropThinking(String(reply || ''), /<(?:修改|整层重做)>/);
         const full = extractTag(text, '整层重做');
         const sum = extractTag(text, '摘要');
         const nf = extractTag(text, '新事实');
@@ -1248,6 +1268,71 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         return `## 用户给这一层的改写安排（最优先，必须做到）\n${lines.join('\n')}\n${how}\n- 改的是情节；文风、格式、字数这些照用户的改写要求和输出要求写，不因为改写而放松\n- 改写后新成立、和原文不一样的事实写进 <改写判定> 的 "事实"`;
     }
 
+    // 译者用来标「拿不准」的括号：全角（）和半角 ()，里面至少两个字
+    const DOUBT_RE = /[（(][^（）()\n]{2,}?[）)]/g;
+    function findDoubtsIn(paras) {
+        const out = [];
+        for (const p of paras || []) {
+            const hits = String(p.text || '').match(DOUBT_RE);
+            if (hits) for (const h of hits) out.push({ id: p.id, text: h });
+        }
+        return out;
+    }
+
+    const FIX_TYPES = ['误译', '漏译', '多译', '术语', '不通顺', '存疑句'];
+
+    /** 对照原文校对的要求：补丁模式写进 <校对>，整层输出（翻译、整层改写）时直接在正文里改 */
+    function buildCompareRules(s, layer, cmp, tr) {
+        const lines = [
+            `## 对照原文校对（本层正文是外文小说的中文译文，机翻后人工润色过）`,
+            `后面附了这层对应的外文原文（${cmp.titles.length ? cmp.titles.join('、') : '对应章节'}）。处理这层时先逐句对照原文校对译文，找出：`,
+            '- 误译：意思和原文不符（主语、人称弄错，谁对谁做了什么弄反，否定肯定弄反，语气、时态、因果错了）',
+            '- 漏译：原文有、译文里漏掉的句子或关键信息',
+            '- 多译：译文里有、原文没有的内容（译者明显有意加的说明除外）',
+            '- 术语：人名、地名、招式、称呼前后译法不一致',
+        ];
+        if (s.compareFluency !== false) lines.push('- 不通顺：中文读不懂、意思含糊、明显翻译腔的句子，按原文意思改通顺（只改确实别扭的，意思对、只是风格不同的不要改）');
+        if (s.compareDoubt !== false) lines.push('- 存疑句：译者把拿不准的句子用（）括了起来。每一处都对照原文核对：译对了就只去掉括号，译错了改对并去掉括号；括号里是正常注释（读音、译注、动作描写）的不用管');
+        if (cmp.partial) lines.push('- 本层正文只是某一章的一部分，原文给的是整章：只核对本层正文里有的部分');
+        if (tr || layer.fullZh) lines.push('- 整层输出正文时，直接在正文里改对');
+        else {
+            lines.push(
+                '- 改法写在 <校对> 里，一行一条，格式和替换补丁一样：`P段号 | 要改的那一句 | =改好的这一句 // 问题类型：说明`',
+                '  - 「要改的那一句」从本层正文那一段原样复制（一字不差，包括标点和括号），可以超过 15 字，要能在那一段里唯一找到',
+                '  - 漏译：写成 `P段号 | 漏掉内容前面紧挨着的那句 | +补译的内容 // 漏译：说明`',
+                `  - 问题类型只能是：${FIX_TYPES.join('、')}；同一句有几个问题合成一条`,
+                '  - 校对的改动不算扩写字数；这层要整层输出 <改写正文> 时，直接在改写正文里改对，<校对> 写「无」',
+                '- 其他要求（主角称呼替换、世界书、表格、扩写补丁、剧情改写）照常做，校对不影响它们',
+            );
+        }
+        return lines.join('\n');
+    }
+
+    /** <校对> 的每一行：和补丁一样的写法，后面多一段「 // 类型：说明」。返回带 fix 信息的补丁 */
+    function parseFixLines(text) {
+        const out = [];
+        const bad = [];
+        for (const rawLine of String(text || '').split('\n')) {
+            const line = rawLine.trim();
+            if (!line || /^(无|没有|无问题)[。.]?$/.test(line)) continue;
+            const cut = line.lastIndexOf('//');
+            const body = cut > 0 ? line.slice(0, cut).trim() : line;
+            const tail = cut > 0 ? line.slice(cut + 2).trim() : '';
+            const r = parsePatchLines(body);
+            if (!r.patches.length) {
+                bad.push(line);
+                continue;
+            }
+            const m = /^([^:：]{1,6})[:：]\s*([\s\S]*)$/.exec(tail);
+            let type = m ? m[1].trim() : '';
+            if (!FIX_TYPES.includes(type)) type = FIX_TYPES.find((t) => tail.includes(t)) || (r.patches[0].op === 'after' ? '漏译' : '误译');
+            const pt = r.patches[0];
+            // 校对的改动整句替换，不受「单条补丁不超过 N 字」限制
+            out.push({ ...pt, force: true, fix: { type, note: m ? m[2].trim() : tail } });
+        }
+        return { patches: out, bad };
+    }
+
     function buildLayerPrompt(layer, settings, state, extra = {}) {
         const s = { ...DEFAULT_SETTINGS, ...settings };
         const layerText = layer.paras.map((p) => p.text).join('\n');
@@ -1266,6 +1351,8 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             parts.push(`你是小说改编助手。任务：把下面这一层小说正文导入角色扮演聊天。按用户的改写要求只输出补丁，同时提取世界书和记忆表格。`);
             parts.push(`## 用户的改写要求\n${(s.rewritePrompt || '').trim()}\n- ${ratioText}`);
         }
+        const cmp = extra.compare && extra.compare.text ? extra.compare : null;
+        if (cmp) parts.push(buildCompareRules(s, layer, cmp, tr));
         if ((s.extraRules || '').trim()) parts.push(`## 其他规则\n${s.extraRules.trim()}`);
         if (!tr) parts.push(PATCH_RULES.replace('{MAX_PATCH}', String(s.maxPatchChars)));
         if ((extra.outputRules || '').trim()) parts.push(`## 输出要求（来自酒馆里开着的世界书，写正文时必须遵守；补丁的补充内容、<改写正文>、译文都算正文）\n${extra.outputRules.trim()}`);
@@ -1306,6 +1393,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         if (guide) format = format.replace('<摘要>本层剧情摘要，100 到 200 字，写清楚谁做了什么</摘要>', () => `<摘要>${guide}</摘要>`);
         if (tr) format = format.replace(/<补丁>[\s\S]*?<\/补丁>/, () => (layer.fullZh ? `<${s.bodyTag}>\n（这里写本层改写后的全部正文）\n</${s.bodyTag}>` : `<${s.bodyTag}>\n本层完整的简体中文译文\n</${s.bodyTag}>`));
         if (tr && !layer.fullZh && s.glossaryEnabled) format += '\n<新术语>\n原文 → 译名\n</新术语>';
+        if (cmp && !tr) format += '\n<校对>\nP段号 | 要改的那一句（从本层正文原样复制）| =改好的这一句 // 问题类型：一句话说明\n</校对>';
         if (!protagonistOf(s, state)) format += '\n<主角>主角的名字，看不出就留空</主角>';
         const custom = parseCustomTags(s.customTags).filter((t) => t.tag !== s.titleTag && t.tag !== s.bodyTag);
         for (const t of custom) format += `\n<${t.tag}>${t.rule || '按用户要求写'}</${t.tag}>`;
@@ -1319,6 +1407,11 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         if (extra.feedback && extra.previousRaw) parts.push(`## 你上一次的输出（用户不满意，要按最后的修改要求重做）\n<上一次输出>\n${extra.previousRaw}\n</上一次输出>`);
         // 翻译不用补丁，原文不带段号，免得 AI 照着段号逐段「原文 → 译文」对照着输出
         const src = tr ? layer.paras.map((p) => p.text) : layer.paras.map((p) => `[P${p.id}]${p.text}`);
+        if (cmp) {
+            parts.push(`## 对照用的外文原文（本层正文是它的中文译文；只用来校对，不要输出、不要翻译）\n<对照原文>\n${cmp.text}\n</对照原文>`);
+            const doubts = s.compareDoubt !== false ? findDoubtsIn(layer.paras) : [];
+            if (doubts.length) parts.push(`## 本层译文里括号括起来的地方（共 ${doubts.length} 处，逐一对照原文核对；正常的注释不用管）\n${doubts.map((d) => `P${d.id}：${d.text}`).join('\n')}`);
+        }
         parts.push(`## 本层正文（第 ${layer.index + 1} 层）\n<原文>\n${src.join('\n')}\n</原文>`);
         // 思考要求放在原文后面：原文几万字，放前面的规则 AI 读到最后就淡了
         parts.push(THINK_BRIEF);
@@ -1329,6 +1422,8 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         const reminders = [];
         if (aiUserName(s, state, tr)) reminders.push((s.aliasReplaceBy || 'mixed') === 'mixed' && !tr ? `主角的易混称呼（${aiAliasesOf(s, state).join('、')}）确实指主角时写成 ${target}，全名不用管；本层出现新的昵称也照这个办法判断；带「君」「酱」「同学」等后缀的只换名字部分，后缀保留（「${target}君」）` : `指主角的名字和称呼一律写成 ${target}；带「君」「酱」「同学」等后缀的只换名字部分，后缀保留（「${target}君」）`);
         if (wrLines.length) reminders.push(`按「名称和称呼替换」换掉：${wrLines.join('；')}`);
+        if (tr) reminders.push(`<${s.bodyTag}> 要从第一段写到最后一段，每段都写出实际正文，不能写「（此段已被改写补丁替换）」「（略）」「（同原文）」这类占位说明`);
+        if (cmp) reminders.push(tr ? '对照外文原文把误译、漏译直接在正文里改对' : '先对照外文原文校对：误译、漏译、括号里的存疑句写进 <校对>，没有就写「无」；<校对> 只管翻译对不对，扩写照常写在 <补丁> 里');
         if (custom.length) reminders.push(`每层都要输出 ${custom.map((t) => `<${t.tag}>`).join('、')}，写在正文后面（不要夹在正文里），按上一份的内容和本层剧情更新，没变化也照抄完整的一份`);
         if ((extra.outputRules || '').trim()) reminders.push('正文（补丁的补充内容、<改写正文>、译文）照「输出要求（来自酒馆里开着的世界书）」里的每一条写，剧情改写时也一样');
         if (reminders.length) parts.push(`再次提醒（硬性要求，按语境做，即使原文、术语表、世界书还是旧写法也要换）：${reminders.join('。')}`);
@@ -1482,7 +1577,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             }
             const op = m[3] === '++' ? 'para' : m[3] === '+' ? 'after' : 'replace';
             // ⟪⟫ 是改写正文里的改动标记，补丁里写了也不能进正文
-            patches.push({ pid: Number(m[1]), anchor: stripChangeMarks(m[2]).trim(), op, text: stripChangeMarks(m[4]).trim() });
+            patches.push({ pid: Number(m[1]), anchor: stripChangeMarks(m[2]).replace(/^[\[［【]P\d+[\]］】]\s*/, '').trim(), op, text: stripChangeMarks(m[4]).trim().replace(/^[\[［【]P\d+[\]］】]\s*/, '') });
         }
         return { patches, bad };
     }
@@ -1508,6 +1603,24 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         const markedParas = old.map(toMark);
         const ok = markedParas.length === finalParas.length && markedParas.every((p, k) => stripMarks(p) === finalParas[k]);
         return { ...r, finalParas, markedParas: ok ? markedParas : null };
+    }
+
+    /** AI 把原文里的 [P段号] 抄进了整层正文：两行以上行首带 [P数字] 就全去掉 */
+    function stripParaLabels(text) {
+        const lines = String(text || '').split('\n');
+        const LABEL = /^(\s*)[\[［【]P\d+[\]］】]\s*/;
+        if (lines.filter((l) => LABEL.test(l)).length < 2) return text;
+        return lines.map((l) => l.replace(LABEL, '$1')).join('\n');
+    }
+
+    /** 旧版存下的结果里，楼层每段开头还带着抄进来的 [P段号]：读档时去掉 */
+    function dropParaLabels(r) {
+        if (!r || !Array.isArray(r.finalParas)) return r;
+        const LABEL = /^[\[［【]P\d+[\]］】]\s*/;
+        const lab = (p) => LABEL.test(String(p).replace(/^[\uE000\uE001]+/, ''));
+        if (r.finalParas.filter(lab).length < 2) return r;
+        const cut = (p) => String(p).replace(/^([\uE000\uE001]*)[\[［【]P\d+[\]］】]\s*/, '$1');
+        return { ...r, finalParas: r.finalParas.map(cut), markedParas: Array.isArray(r.markedParas) ? r.markedParas.map(cut) : r.markedParas };
     }
 
     function stripEchoedSource(text) {
@@ -1537,7 +1650,37 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         return out.join('\n');
     }
 
-    function parseLayerResponse(raw, opts = {}) {
+    /**
+     * 正文里单独一行、整行被括号包着的占位说明：
+     * 「（此段已被改写补丁替换）」「【此处省略】」「（同原文，略）」「(见补丁)」……
+     * 只认括号里带「替换 / 省略 / 略 / 同原文 / 补丁 / 不变」这类说明的，正常的括号旁白不算。
+     */
+    const PLACEHOLDER_LINE_RE = /^[（(【\[［〔]\s*(?:此段|本段|该段|这段|此处|这里|以下|以上|下略|后略|中略|P\d+)?[^）)】\]］〕\n]{0,24}?(?:已被|已经被|被)?[^）)】\]］〕\n]{0,12}?(?:替换|省略|略去|略过|从略|同原文|与原文相同|原文不变|见补丁|改写补丁|补丁|内容不变|不变)[^）)】\]］〕\n]{0,16}[）)】\]］〕]$/;
+    function findPlaceholderLines(text) {
+        return String(text || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l && l.length <= 60 && PLACEHOLDER_LINE_RE.test(l));
+    }
+
+    /**
+     * 回复里有思考段（<thinking>…</thinking>、<think>…</think>）时，只看最后一个结束标签后面的部分：
+     * AI 在思考里提到 <改写正文>、写了半截标签，不能当成正式输出。
+     * 后面连 <bt> 都没有（比如思考标签没闭合、正文写在思考里）就还用整段。
+     */
+    function dropThinking(raw, need = /<bt>/i) {
+        const s = String(raw || '');
+        const re = /<\/(?:thinking|think)>/gi;
+        let last = -1;
+        let m;
+        while ((m = re.exec(s))) last = m.index + m[0].length;
+        if (last < 0) return s;
+        const rest = s.slice(last);
+        return need.test(rest) ? rest : s;
+    }
+
+    function parseLayerResponse(raw0, opts = {}) {
+        const raw = dropThinking(raw0);
         const errors = [];
         const warnings = [];
         const title = extractTag(raw, 'bt');
@@ -1621,6 +1764,14 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             }
         }
         let { patches, bad } = parsePatchLines(patch.content);
+        // 对照原文校对的改动：放在扩写补丁前面，同一处有冲突时先保证改对
+        const fixTag = extractTag(raw, '校对');
+        if (fixTag.found && !opts.translate) {
+            const fx = parseFixLines(fixTag.content);
+            if (fx.patches.length) patches = fx.patches.concat(patches);
+            if (fx.bad.length) warnings.push(`<校对> 有 ${fx.bad.length} 行格式不对，没用上`);
+            if (!fixTag.closed) warnings.push('<校对> 没写完（回复可能被截断），只用了写完的几行');
+        }
         // AI 有时把补丁行（P12 | 锚点 | +…）或「[P3-P5 同原文]」写进 <改写正文>，原样当正文就把这些行放进楼层了
         let rewriteAsPatch = false;
         if (!opts.translate && rewritten.closed && rewritten.content) {
@@ -1639,6 +1790,11 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
                 } else errors.push('<改写正文> 里混进了补丁行（P段号 | 锚点 | …）或「同原文」省略，改写正文要写完整');
             }
         }
+        // 整层输出的正文里夹了「（此段已被改写补丁替换）」「（同上，略）」这类占位行：这段正文就丢了，要重写
+        if (rewritten.closed && rewritten.content && !rewriteAsPatch && !errors.some((e) => e.includes('混进了补丁行'))) {
+            const ph = findPlaceholderLines(stripChangeMarks(rewritten.content));
+            if (ph.length) errors.push(`<${opts.translate ? bodyTag : '改写正文'}> 里有 ${ph.length} 处占位文字（如「${ph[0].slice(0, 30)}」），那几段正文没写出来，要整层写完整`);
+        }
         const aliases = alias.closed
             ? uniq(alias.content.split(/[/／、,，\n]/).map((x) => x.trim()).filter((x) => x && x !== '无'))
             : [];
@@ -1653,9 +1809,9 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             summary: summary.content,
             patches,
             badPatchLines: bad,
-            rewrittenText: rewritten.closed && !rewriteAsPatch ? stripChangeMarks(opts.translate ? stripEchoedSource(rewritten.content) : rewritten.content) : null,
+            rewrittenText: rewritten.closed && !rewriteAsPatch ? stripChangeMarks(opts.translate ? stripEchoedSource(rewritten.content) : stripParaLabels(rewritten.content)) : null,
             // 带 ⟪⟫ 改动标记的版本，只给界面高亮用
-            markedText: rewritten.closed && !rewriteAsPatch && /[⟪⟫]/.test(rewritten.content) ? (opts.translate ? stripEchoedSource(rewritten.content) : rewritten.content) : null,
+            markedText: rewritten.closed && !rewriteAsPatch && /[⟪⟫]/.test(rewritten.content) ? (opts.translate ? stripEchoedSource(rewritten.content) : stripParaLabels(rewritten.content)) : null,
             divergence,
             aliases,
             worldbook,
@@ -1964,7 +2120,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             if (a.length > suf.length && a.endsWith(suf)) {
                 const base = a.slice(0, -suf.length);
                 // 「哥」「姐」这种只在前面确实是主角名字（或称呼）时才拆，免得「大哥」「表姐」被拆成「{{user}}哥」
-                if ((suf === '哥' || suf === '姐') && !(aliases || []).includes(base)) continue;
+                if ((suf === '哥' || suf === '姐') && base !== target && !(aliases || []).includes(base)) continue;
                 return target + suf;
             }
         }
@@ -1973,7 +2129,8 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
 
     /** 长的先换，避免「阿诺斯·沃勒迪戈」被「阿诺斯」先截掉一半 */
     function applyAliases(text, aliases, target, protect = []) {
-        const list = uniq(aliases || []).filter((a) => a !== target).sort((a, b) => b.length - a.length);
+        // 本身已经含着替换目标的称呼（「{{user}}哥」）不用再换：换了会把后面的字吞掉（「{{user}}哥哥」变「{{user}}哥」）
+        const list = uniq(aliases || []).filter((a) => a && a !== target && !a.includes(target)).sort((a, b) => b.length - a.length);
         if (!list.length || !target || !text) return text;
         // 别人的名字里正好含着主角的称呼（「张三丰」里有「张三」）：先把别人的名字整个保护起来，换完再放回去
         const guard = uniq(protect || [])
@@ -2935,10 +3092,14 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const mySeq = seq++;
             if (BOOK_IMAGE_TAG_RE.test(tag.trim())) continue;
             const before = mes.slice(0, m.index).replace(BBI_TAG_RE, '').split('\n').filter((l) => carryNorm(l));
+            const after = mes.slice(m.index + tag.length).replace(BBI_TAG_RE, '').split('\n').filter((l) => carryNorm(l));
             const hash = bbiHash(tag);
             out.push({
                 tag,
                 hash,
+                // 给人看的：原来夹在哪两段中间
+                beforeText: before.length ? before[before.length - 1].trim() : '',
+                afterText: after.length ? after[0].trim() : '',
                 anchor: before.length ? carryNorm(before[before.length - 1]) : '',
                 ratio: before.length / totalLines,
                 entries: bbiEntriesOf(store, hash, mySeq),
@@ -2965,7 +3126,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             if (Number.isInteger(l) && !byLayer.has(l)) byLayer.set(l, m);
         }
         const useOrder = !byLayer.size;
-        const stats = { layers: 0, tags: 0, images: 0, exact: 0, approx: 0, dropped: 0 };
+        const stats = { layers: 0, tags: 0, images: 0, exact: 0, approx: 0, dropped: 0, approxList: [], droppedList: [] };
         let floorNo = 0;
         const chat = (newChat || []).map((msg) => {
             if (!isFloor(msg)) return msg;
@@ -2994,8 +3155,20 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                     const k = Math.min(textIdx.length - 1, Math.max(0, Math.round(s.ratio * textIdx.length) - 1));
                     at = Math.max(textIdx[k], last);
                     stats.approx++;
+                    const nextIdx = textIdx.find((x) => x > at);
+                    stats.approxList.push({
+                        layer: Number.isInteger(layer) ? layer : null,
+                        floor: myNo,
+                        images: s.entries.length,
+                        oldBefore: s.beforeText,
+                        oldAfter: s.afterText,
+                        newBefore: at >= 0 ? lines[at].trim() : '',
+                        newAfter: nextIdx !== undefined ? lines[nextIdx].trim() : '',
+                        percent: Math.round(s.ratio * 100),
+                    });
                 } else {
                     stats.dropped++;
+                    stats.droppedList.push({ layer: Number.isInteger(layer) ? layer : null, floor: myNo, images: s.entries.length, oldBefore: s.beforeText, oldAfter: s.afterText });
                     continue;
                 }
                 last = Math.max(last, at);
@@ -3439,7 +3612,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const paras = splitParagraphs(cleaned.text);
             // 重新分层时，每层提前写好的提示词按这层第一段对回去
             const notes = new Map((E.layers || []).filter((l) => l.note && l.paras && l.paras[0]).map((l) => [l.paras[0].text, l.note]));
-            E.layers = splitLayers(paras, settings);
+            E.layers = splitLayers(paras, { ...settings, wholeChapters: !!cfg.compareSource });
             for (const l of E.layers) if (l.paras[0] && notes.has(l.paras[0].text)) l.note = notes.get(l.paras[0].text);
             const foreign = detectForeign(cleaned.text);
             E.layers.forEach((l) => {
@@ -3497,7 +3670,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             if (!tail.join('').trim()) return { added: 0, from: E.layers.length };
             const base = E.layers.length;
             const idBase = Math.max(0, ...E.layers.flatMap((l) => l.paras.map((p) => p.id || 0)));
-            const add = splitLayers(tail, settings).map((l, n) => ({
+            const add = splitLayers(tail, { ...settings, wholeChapters: !!cfg.compareSource }).map((l, n) => ({
                 ...l,
                 index: base + n,
                 paras: l.paras.map((p) => ({ ...p, id: p.id + idBase })),
@@ -3522,6 +3695,152 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const mode = settings.translateMode;
             l.fullZh = mode === 'full' && !l.foreign;
             l.translate = mode === 'on' || mode === 'full' || (mode === 'auto' && l.foreign);
+        }
+
+        // ---------- 对照原文校对：每层对应的外文原文章节 ----------
+        let cmpCache = null;
+
+        /** 外文原文的章节和本书各章对齐。没选原文、没加载对齐模块返回 null */
+        function compareMap() {
+            const src = cfg.compareSource;
+            const PR = root.NovelImporterProofread;
+            if (!src || !PR || !E.layers.length) return null;
+            const lastL = E.layers[E.layers.length - 1];
+            const sig = [src.length, E.layers.length, lastL.paras.length, lastL.paras.length ? lastL.paras[lastL.paras.length - 1].id : 0, settings.compareRegex, settings.chapterRegex].join('|');
+            if (cmpCache && cmpCache.sig === sig && cmpCache.src === src) return cmpCache;
+            const regex = safeRegex(settings.chapterRegex);
+            const tch = [];
+            const inLayer = E.layers.map(() => []);
+            let cur = null;
+            E.layers.forEach((l, li) => {
+                // 上一层没写完的那一章接着算进这层（这层只有它的一部分）
+                if (cur) inLayer[li].push({ k: tch.length - 1, partial: true });
+                l.paras.forEach((p) => {
+                    if (isChapterTitle(p.text, regex)) {
+                        cur = { title: p.text, key: PR.chapterKey(p.text), chars: 0 };
+                        tch.push(cur);
+                        inLayer[li].push({ k: tch.length - 1, partial: false });
+                    } else {
+                        if (!cur) {
+                            cur = { title: '', key: { kind: 'pre' }, chars: 0 };
+                            tch.push(cur);
+                            inLayer[li].push({ k: tch.length - 1, partial: false });
+                        }
+                        cur.chars += PR.countChars(p.text);
+                    }
+                });
+            });
+            const sLines = PR.normalizeLines(src);
+            const sch = PR.splitChapters(sLines, settings.compareRegex || PR.DEFAULT_SOURCE_CHAPTER_REGEX);
+            const al = PR.alignChapters(sch, tch);
+            const tToS = new Map(al.pairs.map((p) => [p.t, p]));
+            // 一章在下一层接着写时，partial 的那层也要整章原文
+            const layerHasRest = E.layers.map((_l, li) => inLayer[li].map((x) => ({ ...x, partial: x.partial || (li + 1 < E.layers.length && inLayer[li + 1].some((y) => y.partial && y.k === x.k)) })));
+            cmpCache = { sig, src, sLines, sch, tch, al, tToS, inLayer: layerHasRest };
+            return cmpCache;
+        }
+
+        /** 第 i 层要带的外文原文：{text, titles, missing, partial, odd}；没有返回 null */
+        function compareFor(i) {
+            const m = compareMap();
+            if (!m || !m.inLayer[i]) return null;
+            const blocks = [];
+            const titles = [];
+            const missing = [];
+            let partial = false;
+            let odd = false;
+            for (const x of m.inLayer[i]) {
+                const t = m.tch[x.k];
+                const p = m.tToS.get(x.k);
+                if (!p) {
+                    if (t.chars) missing.push(t.title || '（第一章之前）');
+                    continue;
+                }
+                const c = m.sch[p.s];
+                const body = m.sLines.slice(c.start, c.end).map((l) => l.trim()).filter(Boolean).join('\n');
+                if (!body) continue;
+                blocks.push(body);
+                titles.push(c.title || '（开头）');
+                partial = partial || x.partial;
+                odd = odd || !!p.odd;
+            }
+            if (!blocks.length) return { text: '', titles, missing, partial, odd };
+            return { text: blocks.join('\n\n'), titles, missing, partial, odd };
+        }
+
+        /** 对齐情况，给界面显示：原文多少章、对上多少、两边各多出哪些、字数可疑的 */
+        function compareInfo() {
+            const m = compareMap();
+            if (!m) return null;
+            const name = (c) => c.title || '（第一章之前）';
+            return {
+                sourceChapters: m.sch.length,
+                chapters: m.tch.length,
+                pairs: m.al.pairs.map((p) => ({ source: name(m.sch[p.s]), target: name(m.tch[p.t]), sourceChars: m.sch[p.s].chars, targetChars: m.tch[p.t].chars, odd: !!p.odd })),
+                onlySource: m.al.onlySource.map((k) => name(m.sch[k])),
+                onlyTarget: m.al.onlyTarget.filter((k) => m.tch[k].chars).map((k) => name(m.tch[k])),
+            };
+        }
+
+        /**
+         * 撤销第 i 层的一条校对改动（k 是它在 parsed.patches 里的下标）：正文里换回原来那句，可以用「撤销」恢复。
+         * 返回新结果；找不到改动后的句子（之后又被手动改过）时抛错。
+         */
+        function revertFix(i, k) {
+            if (E.running || E.editing.has(i)) throw new Error('这层正在处理中');
+            const r = E.results[i];
+            const pt = r && r.parsed && r.parsed.patches && r.parsed.patches[k];
+            if (!pt || !pt.fix || pt.reverted) throw new Error('没有这条校对改动');
+            const marked = markedParas(i);
+            const back = pt.op === 'replace' ? pt.anchor : '';
+            const swap = (arr, from, to) => {
+                if (!arr) return null;
+                const hits = [];
+                arr.forEach((p, n) => {
+                    let at = p.indexOf(from);
+                    while (at >= 0 && hits.length < 2) {
+                        hits.push({ n, at });
+                        at = p.indexOf(from, at + 1);
+                    }
+                });
+                if (hits.length !== 1) return null;
+                const out = arr.slice();
+                const h = hits[0];
+                out[h.n] = out[h.n].slice(0, h.at) + to + out[h.n].slice(h.at + from.length);
+                return out;
+            };
+            const patches = r.parsed.patches.slice();
+            patches[k] = { ...pt, reverted: true };
+            // 正文还是补丁原样打出来的样子（没手动改过）：去掉这条重新打一遍，同样的句子出现几次也不会撤错
+            const layer = E.layers[i];
+            const rules = r.appliedReplace ? parseWordReplace(r.appliedReplace) : [];
+            const build = (list) => {
+                const out = applyPatches(layer.paras, list.filter((x) => !x.reverted), { maxPatchChars: settings.maxPatchChars, nameForms: r.patchNames }).paras;
+                return rules.length ? out.map((t) => applyWordReplace(t, rules)) : out;
+            };
+            if (layer && !(r.patchStats && r.patchStats.rewritten) && build(r.parsed.patches).join('\n') === (r.finalParas || []).join('\n')) {
+                const nr = { ...r, parsed: { ...r.parsed, patches }, finalParas: build(patches), markedParas: null };
+                pushUndo(nr, r, '撤销校对改动');
+                E.results[i] = nr;
+                emit('layer-done', { index: i, result: nr });
+                return nr;
+            }
+            let finalParas = null;
+            let markedNew = null;
+            if (pt.op === 'replace') {
+                // 用前后文定位更稳：AI 改的句子可能在别处也出现
+                finalParas = swap(r.finalParas, pt.text, back);
+                markedNew = marked ? swap(marked, MARK_OPEN + pt.text + MARK_CLOSE, back) : null;
+            } else {
+                finalParas = swap(r.finalParas, pt.anchor + pt.text, pt.anchor);
+                markedNew = marked ? swap(marked, pt.anchor + MARK_OPEN + pt.text + MARK_CLOSE, pt.anchor) : null;
+            }
+            if (!finalParas) throw new Error('这层之后又改过，正文里这句出现了不止一处或找不到了，没法单独撤销，可以手动编辑这层');
+            const nr = { ...r, parsed: { ...r.parsed, patches }, finalParas, markedParas: markedNew && stripMarks(markedNew.join('\n')) === finalParas.join('\n') ? markedNew : null };
+            pushUndo(nr, r, '撤销校对改动');
+            E.results[i] = nr;
+            emit('layer-done', { index: i, result: nr });
+            return nr;
         }
 
         function buildRequest(i, st, extra = {}) {
@@ -3554,6 +3873,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                 prevTail,
                 prevSourceTail,
                 carryTags,
+                compare: compareFor(i),
                 userPlan: userPlanOf(i),
                 ...extra,
                 needBigSummary: askBig,
@@ -3794,27 +4114,7 @@ ${blocks}`;
                     continue;
                 }
                 await mergeUnseenEntries(i, st, parsed, r);
-                r.raw = raw;
-                r.parsed = parsed;
-                r.warnings = parsed.warnings;
-                const layer = E.layers[i];
-                const useRewrite = !!parsed.rewrittenText && (layer.translate || st.divergence.active || parsed.divergence.triggered || r.planRewrite);
-                if (useRewrite) {
-                    r.finalParas = ensureImageMarkers(layer.paras, splitParagraphs(parsed.rewrittenText));
-                    r.patchStats = { applied: 0, failed: [], addedChars: parsed.rewrittenText.length - layer.chars, rewritten: true, translated: !!layer.translate };
-                } else {
-                    // 主角名的几种写法：AI 引用原句当锚点时常把原名写成 {{user}} 或用户名，宽松比对时互相换着试
-                    r.patchNames = nameFormsOf(st, parsed);
-                    const ap = applyPatches(layer.paras, parsed.patches, { maxPatchChars: settings.maxPatchChars, nameForms: r.patchNames });
-                    r.finalParas = ap.paras;
-                    r.patchStats = { applied: ap.applied, failed: ap.failed, addedChars: ap.addedChars, moved: ap.moved, loose: ap.loose, rewritten: false };
-                }
-                Object.assign(r, settleChangeMarks(r));
-                const c = commit(st, i, r);
-                r.tableActions = c.out.tableActions;
-                r.tableLog = c.out.tableLog;
-                r.divergenceStart = c.out.divergenceStart;
-                r.inDivergence = c.out.inDivergence;
+                finishParsed(i, st, r, raw, parsed);
                 r.status = 'done';
                 // 这层用了多久（含重试、修格式），用来估算剩余时间
                 r.ms = Date.now() - startedAt;
@@ -3825,6 +4125,77 @@ ${blocks}`;
             r.error = String((lastErr && lastErr.message) || lastErr || '未知错误');
             emit('layer-failed', { index: i, error: r.error });
             return r;
+        }
+
+        /** 解析成功的回复落到这层：打补丁或整层替换、提交世界书和表格（不改 status） */
+        function finishParsed(i, st, r, raw, parsed) {
+            r.raw = raw;
+            r.parsed = parsed;
+            r.warnings = parsed.warnings;
+            const layer = E.layers[i];
+            const useRewrite = !!parsed.rewrittenText && (layer.translate || st.divergence.active || parsed.divergence.triggered || r.planRewrite);
+            if (useRewrite) {
+                r.finalParas = ensureImageMarkers(layer.paras, splitParagraphs(parsed.rewrittenText));
+                r.patchStats = { applied: 0, failed: [], addedChars: parsed.rewrittenText.length - layer.chars, rewritten: true, translated: !!layer.translate };
+            } else {
+                // 主角名的几种写法：AI 引用原句当锚点时常把原名写成 {{user}} 或用户名，宽松比对时互相换着试
+                r.patchNames = nameFormsOf(st, parsed);
+                const ap = applyPatches(layer.paras, parsed.patches, { maxPatchChars: settings.maxPatchChars, nameForms: r.patchNames });
+                r.finalParas = ap.paras;
+                r.patchStats = { applied: ap.applied, failed: ap.failed, addedChars: ap.addedChars, moved: ap.moved, loose: ap.loose, rewritten: false };
+            }
+            Object.assign(r, settleChangeMarks(r));
+            const c = commit(st, i, r);
+            r.tableActions = c.out.tableActions;
+            r.tableLog = c.out.tableLog;
+            r.divergenceStart = c.out.divergenceStart;
+            r.inDivergence = c.out.inDivergence;
+        }
+
+        /**
+         * 用「每次请求的原始输出」里第 k 次的正文请求结果当这层的结果（比如那次被误判失败了）。
+         * 重新解析一遍，还不行就报错；能用就和重 roll 一样换上，可以撤销，后面的层保留。
+         */
+        async function adoptCall(i, k) {
+            return runSingle(async () => {
+                const r0 = E.results[i];
+                const call = r0 && (r0.calls || [])[k];
+                if (!call || (call.purpose && call.purpose !== 'layer') || !call.raw) throw new Error('这次不是正文请求，或者没有输出');
+                const st = replay(i);
+                const layer = E.layers[i];
+                const popts = { translate: !!layer.translate, bodyTag: settings.bodyTag, sourceChars: layer.chars };
+                let parsed = parseLayerResponse(call.raw, popts);
+                if (!parsed.ok && parsed.jsonOnly) parsed = parseLayerResponse(call.raw, { ...popts, lenient: true });
+                if (!parsed.ok) throw new Error(`这次的输出还是不能用：${parsed.errors.join('；')}`);
+                const r = {
+                    status: 'running',
+                    attempts: r0.attempts,
+                    providedNames: r0.providedNames,
+                    askedBigSummary: r0.askedBigSummary,
+                    prompt: r0.prompt,
+                    request: call.request || r0.request,
+                    customPrompt: r0.customPrompt,
+                    planRewrite: r0.planRewrite,
+                    planResume: r0.planResume,
+                    calls: [...(r0.calls || [])],
+                    tokens: r0.tokens ? { ...r0.tokens } : undefined,
+                };
+                E.results[i] = r;
+                try {
+                    await mergeUnseenEntries(i, st, parsed, r);
+                    finishParsed(i, st, r, call.raw, parsed);
+                } catch (e) {
+                    r0.calls = r.calls;
+                    E.results[i] = r0;
+                    throw e;
+                }
+                r.status = 'done';
+                r.ms = r0.ms;
+                if (r0.status === 'done') pushUndo(r, r0, `用第 ${k + 1} 次输出`);
+                emit('layer-done', { index: i, result: r });
+                emit('run-end', { done: E.results.filter((x) => x && x.status === 'done').length, total: E.layers.length });
+                return r;
+            });
         }
 
         function shouldReview(r) {
@@ -4875,7 +5246,7 @@ ${blocks}`;
                 const orig = new Set(layer.paras.map((p) => norm(p.text)));
                 paras = r.finalParas.map((t) => (orig.has(norm(t)) || !norm(t) ? t : MARK_OPEN + t + MARK_CLOSE));
             } else {
-                paras = applied(applyPatches(layer.paras, (r.parsed && r.parsed.patches) || [], { maxPatchChars: settings.maxPatchChars, mark: true, nameForms: r.patchNames }).paras);
+                paras = applied(applyPatches(layer.paras, ((r.parsed && r.parsed.patches) || []).filter((pt) => !pt.reverted), { maxPatchChars: settings.maxPatchChars, mark: true, nameForms: r.patchNames }).paras);
                 if (stripMarks(paras.join('\n')) !== r.finalParas.join('\n')) return null;
             }
             return paras;
@@ -5051,7 +5422,7 @@ ${sums}
         function restore(data) {
             if (!data) return;
             E.layers = data.layers || [];
-            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : settleChangeMarks(r)));
+            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : dropParaLabels(settleChangeMarks(r))));
             E.stats = data.stats || E.stats;
             E.reviewing = data.reviewing ?? null;
             E.cardInfo = data.cardInfo || null;
@@ -5485,6 +5856,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
             previewReplaceInResults,
             setLayerNote,
             rerollLayer,
+            adoptCall,
             estimateRemaining,
             resetFrom,
             replay,
@@ -5534,6 +5906,9 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
             },
             retryFailedPatches,
             dropFailedPatches,
+            revertFix,
+            compareFor,
+            compareInfo,
             entryHistory,
             setEntryContent,
             aiMergeEntry,
@@ -5898,6 +6273,12 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         isPartialWbUpdate,
         promptBreakdown,
         parsePatchLines,
+        parseFixLines,
+        findPlaceholderLines,
+        stripParaLabels,
+        dropThinking,
+        findDoubtsIn,
+        FIX_TYPES,
         parseLayerResponse,
         applyPatches,
         mergeAliases,

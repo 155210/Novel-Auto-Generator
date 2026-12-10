@@ -233,6 +233,9 @@ describe('称呼替换', () => {
         expect(C.applyAliases('文雄君来了，文雄说。小文酱也在。', ['文雄', '文雄君', '小文酱'], '{{user}}')).toBe('{{user}}君来了，{{user}}说。{{user}}酱也在。');
         // 「哥」「姐」只在前面确实是主角名字时才拆
         expect(C.applyAliases('文雄哥和大哥', ['文雄', '文雄哥', '大哥'], '{{user}}')).toBe('{{user}}哥和{{user}}');
+        // 称呼里本身带着 {{user}}：不吞后面的字
+        expect(C.applyAliases('在{{user}}哥哥的房间，{{user}}哥来了', ['文雄', '{{user}}哥'], '{{user}}')).toBe('在{{user}}哥哥的房间，{{user}}哥来了');
+        expect(C.applyAliases('文雄哥哥来了', ['文雄', '文雄哥'], '{{user}}')).toBe('{{user}}哥哥来了');
     });
 
     it('长的称呼先替换', () => {
@@ -1217,6 +1220,30 @@ describe('运行引擎', () => {
         await text.engine.run();
         expect(text.calls[0].messages.slice(-1)[0].content).not.toContain('主角在输出里写成');
         expect(text.engine.renderFloors()[0].mes).toContain('{{user}}推门而入');
+    });
+
+    it('用某次请求的原始输出当这层结果：重新解析、后面的层保留、能撤销', async () => {
+        const { engine } = makeEngine((layer) => normal(layer));
+        await engine.run();
+        const later = engine.results[2];
+        const old = engine.results[1];
+        const raw = normal(1).replace('摘要2', '摘要2-旧的那次');
+        old.calls.push({ purpose: 'layer', attempt: 0, raw, problem: '当时误判' });
+        const k = old.calls.length - 1;
+        const res = await engine.adoptCall(1, k);
+        expect(res.status).toBe('done');
+        expect(engine.results[1].parsed.summary).toBe('摘要2-旧的那次');
+        expect(engine.results[2]).toBe(later);
+        engine.undoLayer(1);
+        expect(engine.results[1].parsed.summary).toBe(old.parsed.summary);
+        engine.results[1].calls.push({ purpose: 'layer', attempt: 0, raw: '坏掉的回复' });
+        let msg = '';
+        try {
+            await engine.adoptCall(1, engine.results[1].calls.length - 1);
+        } catch (e) {
+            msg = e.message;
+        }
+        expect(msg.includes('还是不能用')).toBe(true);
     });
 
     it('只重 roll 一层，后面的层保留；失败时放回旧结果', async () => {
@@ -2606,7 +2633,7 @@ describe('从旧聊天搬柏宝绘插图', () => {
         expect(st[C.bbiHash(tagA)]).toEqual([entry('/user/images/a.png', 0)]);
         expect(st[C.bbiHash(book)]).toEqual([entry('/user/images/book2.png', 1)]);
         expect(st[C.bbiHash(tagB)]).toEqual([entry('/user/images/b.png', 2)]);
-        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, charFloors: 0, charOps: 0, charBase: false });
+        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false });
         expect(m.extra.novel_importer.layer).toBe(0);
     });
 
@@ -2615,9 +2642,12 @@ describe('从旧聊天搬柏宝绘插图', () => {
         const r = C.carryBbiImages(fresh, oldChat);
         expect(r.chat[1].mes).toBe(`<content>\n新甲。\n新乙。\n新丙。\n新丁。\n${tagC}\n</content>`);
         expect([r.stats.approx, r.stats.exact]).toEqual([1, 0]);
+        const a = r.stats.approxList[0];
+        expect([a.layer, a.oldBefore, a.oldAfter, a.newBefore, a.percent]).toEqual([1, '丁。', '', '新丁。', 100]);
         const off = C.carryBbiImages(fresh, oldChat, { changed: false });
         expect(off.chat[1]).toBe(fresh[1]);
         expect(off.stats.dropped).toBe(1);
+        expect(off.stats.droppedList[0].oldBefore).toBe('丁。');
     });
 
     it('旧聊天没有层号时按楼层顺序对；能读酒馆导出的 jsonl', () => {

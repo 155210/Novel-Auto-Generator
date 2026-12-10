@@ -259,6 +259,8 @@
             hero: typeof p.hero === 'string' ? p.hero : '', // 预扫描投票认出的主角
             overallReq: typeof p.overallReq === 'string' ? p.overallReq : '', // 整体改写：用户想怎么改
             overall: p.overall && typeof p.overall === 'object' ? p.overall : null, // 整体改写：AI 出的方案 {idea, facts}
+            gen: Number(p.gen) || 0, // 改写点是第几版（每出一版新的改写点 +1）
+            adopted: Array.isArray(p.adopted) ? p.adopted : [], // 采用改写点时写进去的 [{layer, text, gen, resume}]，换新一版时用来撤掉
         };
     }
 
@@ -303,6 +305,92 @@
         if (Object.keys(cur).length) layers[i] = cur;
         else delete layers[i];
         return { ...p, layers };
+    }
+
+    /**
+     * 出了新一版改写点：版本号 +1，之前采用的算旧版。
+     * prevPoints：上一版整体方案的改写点。老版本采用时没有记录，这里把还原样留在各层指令里的那几条补记上，好在下次采用时撤掉。
+     */
+    function bumpPlanGen(plan, prevPoints) {
+        let p = normalizePlan(plan);
+        if (Array.isArray(prevPoints) && prevPoints.length) {
+            const have = new Set(p.adopted.map((a) => `${a.layer}\u0000${a.text}`));
+            const add = [];
+            for (const x of prevPoints) {
+                const text = String((x && x.change) || '').trim();
+                if (!text || have.has(`${x.layer}\u0000${text}`)) continue;
+                if (!layerPlan(p, x.layer).instruction.includes(text)) continue;
+                have.add(`${x.layer}\u0000${text}`);
+                add.push({ layer: x.layer, text, gen: p.gen, resume: null });
+            }
+            if (add.length) p = { ...p, adopted: [...p.adopted, ...add] };
+        }
+        return { ...p, gen: p.gen + 1 };
+    }
+
+    /** 清空所有层的改写指令（新大纲、插入等不动），返回 { plan, count } */
+    function clearAllInstructions(plan) {
+        let p = normalizePlan(plan);
+        let count = 0;
+        for (const k of Object.keys(p.layers)) {
+            if (!layerPlan(p, Number(k)).instruction) continue;
+            p = setLayerPlan(p, Number(k), { instruction: '' });
+            count += 1;
+        }
+        return { plan: { ...p, adopted: [] }, count };
+    }
+
+    function removeOnce(instr, text) {
+        const i = instr.indexOf(text);
+        if (i < 0) return null;
+        return (instr.slice(0, i) + instr.slice(i + text.length)).replace(/\n{2,}/g, '\n').replace(/^\n+|\n+$/g, '');
+    }
+
+    /**
+     * 撤掉旧版改写点写进各层的指令（用户手改过、对不上原文的那条不动）和顺带标的接回。
+     * 返回 { plan, layers: 撤了哪些层, kept: 对不上没撤的条数 }
+     */
+    function stripOldAdopted(plan) {
+        let p = normalizePlan(plan);
+        const old = p.adopted.filter((a) => (Number(a.gen) || 0) < p.gen);
+        if (!old.length) return { plan: p, layers: [], kept: 0 };
+        const layers = new Set();
+        let kept = 0;
+        for (const a of old) {
+            const lp = layerPlan(p, a.layer);
+            const next = removeOnce(lp.instruction, String(a.text || ''));
+            if (next === null) kept += 1;
+            else {
+                p = setLayerPlan(p, a.layer, { instruction: next });
+                layers.add(a.layer);
+            }
+            if (a.resume !== null && a.resume !== undefined && layerPlan(p, a.resume).resume) p = setLayerPlan(p, a.resume, { resume: false });
+        }
+        p = { ...p, adopted: p.adopted.filter((a) => (Number(a.gen) || 0) >= p.gen) };
+        return { plan: p, layers: [...layers].sort((x, y) => x - y), kept };
+    }
+
+    /**
+     * 采用一条改写点：整体方案的先撤掉旧版写进去的，再把这条接在这层指令后面（同样的话已经在就不重复）。
+     * 返回 { plan, replaced: stripOldAdopted 的结果 }
+     */
+    function adoptPoint(plan, s, opts = {}) {
+        // 只有整体方案的改写点会被新一版换掉；单独的「AI 提议」不记、不撤
+        const overall = !!opts.overall;
+        const r = overall ? stripOldAdopted(plan) : { plan: normalizePlan(plan), layers: [], kept: 0 };
+        let p = r.plan;
+        const text = String((s && s.change) || '').trim();
+        if (!s || !text) return { plan: p, replaced: r };
+        const lp = layerPlan(p, s.layer);
+        const has = lp.instruction.includes(text);
+        if (!has) p = setLayerPlan(p, s.layer, { instruction: lp.instruction ? `${lp.instruction}\n${text}` : text });
+        let resume = null;
+        if (s.resume !== null && s.resume !== undefined && s.resume >= s.layer && !layerPlan(p, s.resume).resume) {
+            p = setLayerPlan(p, s.resume, { resume: true });
+            resume = s.resume;
+        }
+        if (overall && (!has || resume !== null)) p = { ...p, adopted: [...p.adopted, { layer: s.layer, text, gen: p.gen, resume }] };
+        return { plan: p, replaced: r };
     }
 
     /** 这层有没有用户要的改写（指令、新大纲、插入、压缩） */
@@ -803,6 +891,10 @@ ${after || '（到结尾）'}
         buildOverallPrompt,
         parseOverallResponse,
         pointKey,
+        bumpPlanGen,
+        clearAllInstructions,
+        stripOldAdopted,
+        adoptPoint,
         composeFeedback,
         parseSuggestResponse,
         buildOutlinePrompt,

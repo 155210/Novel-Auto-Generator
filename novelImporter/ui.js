@@ -66,6 +66,8 @@
         planBook: '', // 剧情地图属于哪本书（全文哈希），导入别的书时清空地图
         stWorlds: null, // 酒馆里开着的世界书：[{name, source, count, chars, rules}]，开始处理时重读
         outputRules: '', // 勾选的那几本拼成的输出要求
+        compareText: '', // 对照原文：小说是中文译文时另选的外文原文，每层带上对应章节让 AI 校对译文
+        compareName: '',
         images: [], // EPUB 插图：[{id, name, mime, data(base64)}]，正文里是〔插图id〕
         imagePaths: null, // 已上传到酒馆的插图：{card, map: {id: path}}
         tab: 'file',
@@ -500,6 +502,9 @@
                 hint: '改了不用重新分层，之后跑的层（包括重 roll）按新模式；已经跑完的层不变',
             },
             { key: 'glossaryEnabled', label: '翻译时用术语表统一人名地名', type: 'check', hint: '每层顺带补充新词，只发给 AI，不进正文' },
+            { key: 'compareFluency', label: '对照原文时也改读不通的句子', type: 'check', hint: '导入了对照原文才有用。关掉就只改误译、漏译、术语，不动文笔' },
+            { key: 'compareDoubt', label: '对照原文时重点核对（）里的存疑句', type: 'check', hint: '译者把拿不准的句子用括号括起来的：译对了去掉括号，译错了改对再去掉括号' },
+            { key: 'compareRegex', label: '对照原文的章节标题规则（正则）', type: 'text', hint: '空着用默认：认第1話、１話、第一章、プロローグ、幕間、あとがき 等。原文章节对不上时改这里' },
             { key: 'glossaryMax', label: '每层最多带多少条术语', type: 'number', hint: '只带本层原文里出现的，默认 300' },
             {
                 key: 'titleMode',
@@ -727,6 +732,7 @@
             { key: 'extraBody', label: '额外请求参数（JSON，高级）', type: 'textarea', rows: 2, hint: '原样合并进请求体，比如 {"thinking": {"type": "enabled", "budget_tokens": 4000}}；具体写法看你的中转站支持什么，留空就不加' },
             { key: 'apiTimeout', label: '无响应超时（毫秒）', type: 'number' },
             { key: 'retries', label: '格式错误重试次数', type: 'number' },
+            { key: 'netRetries', label: '请求失败重试次数', type: 'number', hint: '断网、超时、传到一半断了时最多再试几次，0 = 不重试直接算失败。每次「格式错误重试」都会各自按这个数重试，所以一层最多请求（格式错误重试次数 + 1）×（这个数 + 1）次' },
             { key: 'layerDelayMin', label: '每层之间最少等几秒', type: 'number', hint: '处理完一层后随机等一会儿再发下一层，在最少和最多之间随机取；两个都填 0 就不等' },
             { key: 'layerDelayMax', label: '每层之间最多等几秒', type: 'number' },
             { key: 'keepAlive', label: '处理时保持后台运行', type: 'check', hint: '有请求在跑时放一段听不见的声音，切到别的 App 时页面不容易被暂停；不打断正在放的音乐。日志里会写「后台保活已启动」，页面被暂停过也会写暂停了多少秒' },
@@ -738,12 +744,12 @@
     /** 不常用的设置：收在每组最下面，只列名字，要用再点开 */
     const ADV_KEYS = new Set(
         `chapterRegex adRemovePrevLine repeatParaLimit repeatParaMinChars keepSeparatorLines cleanKeep
-         glossaryMax bodyTitleFormat bodyBlankLines
+         glossaryMax bodyTitleFormat bodyBlankLines compareRegex
          maxPatchChars outputFormat jsonReminder extraRules prevTailChars carryTags recapLayers
          aliasBlacklist aliasReplaceBy aliasAmbiguous customTags floorTagsBefore floorTags
          worldbookContextChars wbUpdateMode floorSummaryTemplate plotPosition plotDepth plotOrder plotAutoIncrement
          tableMessageTemplate tableRoles.singleRow tableRoles.appendOnly tableRoles.eventTable tableRoles.summaryTable tablePrompt tableContextRows tableContextAll
-         extraBody apiTimeout retries layerDelayMin layerDelayMax`.split(/\s+/),
+         extraBody apiTimeout retries netRetries layerDelayMin layerDelayMax`.split(/\s+/),
     );
     /** 选项少的下拉框做成一排按钮，一眼看到有哪几种 */
     const SEG_LABELS = {
@@ -1475,9 +1481,9 @@ onmessage = async (e) => {
     /** 给引擎用：网络错误自己退避重试，格式错误交给引擎重试 */
     async function callModel(messages, info) {
         let last;
-        // 传到一半才断的，前面那段已经花了 token：最多再试 3 次，免得一直出同样的错还一直花钱
-        let midStream = 0;
-        for (let k = 0; k <= NET_BACKOFF.length; k++) {
+        // 请求失败最多再试几次（设置里能改）；传到一半才断的前面那段已经花了 token，同样算在里面
+        const maxRetry = Math.max(0, Math.min(20, Math.floor(Number(State.settings.netRetries ?? 3)) || 0));
+        for (let k = 0; k <= maxRetry; k++) {
             if (State.stopped) throw new Error('ABORTED');
             try {
                 const meta = {};
@@ -1507,11 +1513,14 @@ onmessage = async (e) => {
                 return { text, usage: meta.usage, think: meta.think || '' };
             } catch (e) {
                 last = e;
-                if (!e.retryable || k === NET_BACKOFF.length) throw e;
-                if (e.midStream && ++midStream > 3) throw e;
-                log(`第 ${info.layer + 1} 层请求失败，${NET_BACKOFF[k]} 秒后重试：${e.message}`);
+                if (!e.retryable || k >= maxRetry) {
+                    if (e.retryable && maxRetry) log(`第 ${info.layer + 1} 层请求失败，已重试 ${maxRetry} 次，不再重试（「请求失败重试次数」可改）：${e.message}`);
+                    throw e;
+                }
+                const wait = NET_BACKOFF[Math.min(k, NET_BACKOFF.length - 1)];
+                log(`第 ${info.layer + 1} 层请求失败，${wait} 秒后重试（第 ${k + 1}/${maxRetry} 次）：${e.message}`);
                 // 等的时候每秒看一眼，点了停止马上停
-                for (let t = 0; t < NET_BACKOFF[k] && !State.stopped; t++) await sleep(1000);
+                for (let t = 0; t < wait && !State.stopped; t++) await sleep(1000);
             }
         }
         throw last;
@@ -1572,6 +1581,8 @@ onmessage = async (e) => {
             planBook: State.planBook,
             images: State.images,
             imagePaths: State.imagePaths,
+            compareText: State.compareText,
+            compareName: State.compareName,
             meta: State.meta,
             engine: State.engine ? State.engine.serialize() : null,
         };
@@ -1597,6 +1608,8 @@ onmessage = async (e) => {
         State.planBook = snap.planBook || '';
         State.images = snap.images || [];
         State.imagePaths = snap.imagePaths || null;
+        State.compareText = snap.compareText || '';
+        State.compareName = snap.compareName || '';
         State.meta = { ...State.meta, ...(snap.meta || {}) };
         if (snap.engine) {
             State.engine = makeEngine(snap.engine.settings);
@@ -1634,6 +1647,10 @@ onmessage = async (e) => {
             },
             get glossaryRemoved() {
                 return State.glossaryRemoved;
+            },
+            // 对照原文随时能选、能换，引擎每次取最新的
+            get compareSource() {
+                return State.compareText;
             },
             // 既成事实账本在面板里随时能改，引擎每次取最新的
             get ledgerManual() {
@@ -1762,6 +1779,19 @@ onmessage = async (e) => {
         const n = (State.stWorlds || []).filter((b) => !(State.settings.stWorldExclude || []).includes(b.name) && b.rules).length;
         log(`带上酒馆世界书 ${n} 本作为输出要求，约 ${State.outputRules.length} 字`);
         return true;
+    }
+
+    /**
+     * 重 roll、按要求改、带意见重做这些单层操作不经过「开始」：
+     * 刷新页面后 State.outputRules 是空的，不先读一遍酒馆世界书，输出要求就没发出去。
+     */
+    async function ensureOutputRules() {
+        if (!State.settings.stWorldEnabled) return;
+        try {
+            await refreshStWorlds();
+        } catch (e) {
+            toast(`读取酒馆世界书失败，这次没带输出要求：${e.message}`, 'error');
+        }
     }
 
     function stop() {
@@ -2166,9 +2196,31 @@ onmessage = async (e) => {
             const r = C.carryBbiImages(out.chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false });
             const st = r.stats;
             carryInfo(st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图`);
+            Carry.lastStats = st;
+            const vb = $('nim-carry-view');
+            if (vb) {
+                vb.hidden = !(st.approx || st.dropped);
+                vb.textContent = `看按大概位置放的 ${st.approx} 个${st.dropped ? `、没搬的 ${st.dropped} 个` : ''}`;
+            }
         } catch (e) {
             carryInfo(`已读取「${Carry.label}」，处理结果还没好，导入时再搬：${e.message}`);
         }
+    }
+
+    /** 按大概位置放的插图：原来夹在哪两段之间，现在放在哪两段之间 */
+    function openCarryView() {
+        const st = Carry.lastStats;
+        if (!st || !(st.approxList.length || st.droppedList.length)) return toast('没有按大概位置放的插图', 'info');
+        const cut = (t) => esc(String(t || '').length > 60 ? `${String(t).slice(0, 60)}…` : String(t || ''));
+        const where = (x) => `${x.layer !== null ? `第 ${x.layer + 1} 层` : `第 ${x.floor + 1} 楼`}${x.images > 1 ? ` · ${x.images} 张` : ''}`;
+        const between = (a, b) => `<div class="nim-carry-q">${a ? `「${cut(a)}」` : '（这层开头）'}</div><div class="nim-carry-pin">🖼 插图</div><div class="nim-carry-q">${b ? `「${cut(b)}」` : '（这层结尾）'}</div>`;
+        const rows = st.approxList
+            .map((x) => `<div class="nim-carry-item"><div class="nim-sub">${where(x)} · 原来在这层约 ${x.percent}% 处</div><div class="nim-carry-cols"><div><div class="nim-muted">原来</div>${between(x.oldBefore, x.oldAfter)}</div><div><div class="nim-muted">现在</div>${between(x.newBefore, x.newAfter)}</div></div></div>`)
+            .join('');
+        const dropped = st.droppedList.length
+            ? `<div class="nim-sub nim-mt">没搬的 ${st.droppedList.length} 个（没勾「改过的段落也按大概位置搬」）</div>` + st.droppedList.map((x) => `<div class="nim-carry-item"><div class="nim-sub">${where(x)}</div>${between(x.oldBefore, x.oldAfter)}</div>`).join('')
+            : '';
+        openWbt('按大概位置放的柏宝绘插图', `<div class="nim-muted">这些插图原来前后的段落改过了，找不到原位置，按它在这层里的大概比例放。左边是原来夹在哪两段之间，右边是现在放的位置。不满意可以导入后在酒馆里用柏宝绘挪，或者取消勾选「改过的段落也按大概位置搬」不搬这些。</div>${rows}${dropped}`);
     }
 
     async function loadCarry() {
@@ -2257,6 +2309,8 @@ onmessage = async (e) => {
         const images = [];
         const seen = new Map(); // zip 路径 -> id，同一张图多次出现只存一份
         const texts = [];
+        const toc = await readEpubToc(zip, opf, base, manifest, xml);
+        let tocAdded = 0;
         for (const ref of opf.querySelectorAll('spine itemref')) {
             const item = manifest[ref.getAttribute('idref')];
             if (!item || !/html/.test(item.type)) continue;
@@ -2287,6 +2341,7 @@ onmessage = async (e) => {
                 const host = el.tagName.toLowerCase() === 'image' && el.closest('svg') ? el.closest('svg') : el;
                 host.replaceWith(doc.createTextNode(marker));
             }
+            tocAdded += insertTocTitles(doc, toc.get(path));
             doc.querySelectorAll('br').forEach((el) => el.replaceWith('\n'));
             doc.querySelectorAll('p, div, h1, h2, h3, h4, h5, h6, li, tr, blockquote, section, article').forEach((el) => el.append('\n'));
             const text = (doc.body.textContent || '')
@@ -2296,7 +2351,74 @@ onmessage = async (e) => {
                 .trim();
             if (text) texts.push(text);
         }
-        return { title, text: texts.join('\n'), images };
+        return { title, text: texts.join('\n'), images, tocAdded };
+    }
+
+    /** 读 EPUB 目录（EPUB3 的 nav 或 EPUB2 的 toc.ncx）：zip 路径 -> [{ frag, title }] */
+    async function readEpubToc(zip, opf, base, manifest, xml) {
+        const map = new Map();
+        const add = (dir, href, label) => {
+            const title = String(label || '').replace(/\s+/g, ' ').trim();
+            if (!href || !title || /^(data|https?|mailto):/i.test(href)) return;
+            const path = resolvePath(dir, href);
+            const frag = href.includes('#') ? decodeURIComponent(href.slice(href.indexOf('#') + 1)) : '';
+            if (!map.has(path)) map.set(path, []);
+            const arr = map.get(path);
+            if (!arr.some((e) => e.frag === frag && e.title === title)) arr.push({ frag, title });
+        };
+        const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/') + 1) : '');
+        try {
+            const navItem = [...opf.querySelectorAll('manifest item')].find((it) => /(^|\s)nav(\s|$)/.test(it.getAttribute('properties') || ''));
+            if (navItem) {
+                const p = resolvePath(base, navItem.getAttribute('href'));
+                const f = zip.file(p);
+                if (f) {
+                    const doc = new DOMParser().parseFromString(await f.async('string'), 'text/html');
+                    const navs = [...doc.querySelectorAll('nav')];
+                    const tocNav = navs.find((n) => /toc/.test(n.getAttribute('epub:type') || n.getAttribute('type') || '')) || navs[0];
+                    if (tocNav) tocNav.querySelectorAll('a[href]').forEach((a) => add(dirOf(p), a.getAttribute('href'), a.textContent));
+                }
+            }
+            if (!map.size) {
+                const tocId = opf.querySelector('spine')?.getAttribute('toc');
+                const ncx = (tocId && manifest[tocId]) || Object.values(manifest).find((m) => /dtbncx/.test(m.type));
+                const p = ncx && resolvePath(base, ncx.href);
+                const f = p && zip.file(p);
+                if (f) {
+                    const doc = xml(await f.async('string'));
+                    [...doc.getElementsByTagName('navPoint')].forEach((np) => {
+                        const label = [...np.children].find((c) => c.localName === 'navLabel');
+                        const content = [...np.children].find((c) => c.localName === 'content');
+                        add(dirOf(p), content && content.getAttribute('src'), label && label.textContent);
+                    });
+                }
+            }
+        } catch (e) {
+            console.warn('[NovelImporter] 读 EPUB 目录失败', e);
+        }
+        return map;
+    }
+
+    /** 正文里没有目录标题时，把标题插到章节开头（或目录指向的锚点前），返回插了几个 */
+    function insertTocTitles(doc, entries) {
+        if (!entries || !entries.length || !doc.body) return 0;
+        const norm = (t) => String(t || '').replace(/[\s\u3000]+/g, '');
+        let n = 0;
+        for (const { frag, title } of entries) {
+            const key = norm(title);
+            if (!key) continue;
+            let at = frag ? doc.getElementById(frag) : null;
+            if (frag && !at) continue;
+            // 锚点本身或其后面一小段里已经有这个标题就不插
+            const head = at ? norm(at.textContent).slice(0, key.length + 40) : norm(doc.body.textContent).slice(0, key.length + 200);
+            if (head.includes(key)) continue;
+            const p = doc.createElement('p');
+            p.textContent = title;
+            if (at && at !== doc.body) at.parentNode.insertBefore(p, at);
+            else doc.body.insertBefore(p, doc.body.firstChild);
+            n += 1;
+        }
+        return n;
     }
 
     // ============================================
@@ -2315,6 +2437,7 @@ onmessage = async (e) => {
                 const r = await parseEpubWithImages(await file.arrayBuffer());
                 text = r.text;
                 images = r.images;
+                if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
             } else text = await decodeTxt(file);
         } catch (e) {
             setStatus('');
@@ -2351,6 +2474,7 @@ onmessage = async (e) => {
                 const r = await parseEpubWithImages(await file.arrayBuffer());
                 text = r.text;
                 images = r.images;
+                if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
             } else text = await decodeTxt(file);
         } catch (err) {
             setStatus('');
@@ -2465,6 +2589,91 @@ onmessage = async (e) => {
         } catch (e) {
             toast(`读取失败：${e.message}`, 'error');
         }
+    }
+
+    // ============================================
+    // 对照原文（小说是中文译文时，另选外文原文校对）
+    // ============================================
+
+    async function onCompareFile(file) {
+        if (runningBlock('换对照原文')) return;
+        let text;
+        try {
+            if (/\.epub$/i.test(file.name)) {
+                const r = await parseEpubWithImages(await file.arrayBuffer());
+                text = String(r.text || '').replace(/^〔插图\d+〕$/gm, '');
+                if (r.tocAdded) toast(`原文 EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
+            } else text = await decodeTxt(file);
+        } catch (e) {
+            return toast(`读取失败：${e.message}`, 'error');
+        }
+        if (!text.trim()) return toast('文件是空的', 'warning');
+        State.compareText = text;
+        State.compareName = file.name;
+        log(`已读取对照原文 ${file.name}，${text.length} 字。之后每层会带上对应的原文章节，让 AI 对照着校对译文`);
+        afterCompareChange();
+    }
+
+    function clearCompare() {
+        if (!State.compareText) return;
+        if (runningBlock('清除对照原文')) return;
+        State.compareText = '';
+        State.compareName = '';
+        log('已清除对照原文，之后的层不再校对译文');
+        afterCompareChange();
+    }
+
+    /** 对照原文时一章不拆：没处理过就直接按整章重新分层；处理过的提示一下，已处理的层不动 */
+    function afterCompareChange() {
+        const e = State.engine;
+        const done = e ? e.results.filter((r) => r && r.status === 'done').length : 0;
+        if (State.text && !done) prepareLayers();
+        else {
+            if (done) toast(`已经处理了 ${done} 层，没有重新分层；后面的层会${State.compareText ? '带上原文校对' : '不再校对'}。想按整章重新分层，到设置「分层与清洗」点「按当前设置重新分层」`, 'info');
+            saveProgress();
+            renderAll();
+        }
+        const ci = State.compareText && State.engine ? State.engine.compareInfo() : null;
+        if (ci) {
+            log(`对照原文：原文 ${ci.sourceChapters} 章，对上 ${ci.pairs.length} 章${ci.onlySource.length ? `；原文多出 ${ci.onlySource.length} 章（${ci.onlySource.slice(0, 5).join('、')}${ci.onlySource.length > 5 ? ' 等' : ''}）` : ''}${ci.onlyTarget.length ? `；译文 ${ci.onlyTarget.length} 章没找到原文（${ci.onlyTarget.slice(0, 5).join('、')}${ci.onlyTarget.length > 5 ? ' 等' : ''}），这几章不校对` : ''}`);
+            const hint = chapterRuleHint(ci);
+            if (hint) {
+                log(`对照原文：${hint}`);
+                toast('章节没对齐好，点「看章节对齐」看原因', 'warning');
+            }
+        }
+    }
+
+    /** 两边认出的章数差太多、或者有一章大得离谱：多半是章节标题规则没对上，告诉用户改哪里 */
+    function chapterRuleHint(ci) {
+        const big = ci.pairs.concat().sort((a, b) => b.targetChars - a.targetChars)[0];
+        const layerChars = Number(State.settings.layerChars) || 15000;
+        if (ci.chapters < ci.sourceChapters * 0.5)
+            return `译文只认出 ${ci.chapters} 章，原文 ${ci.sourceChapters} 章：译文的章节标题多半没认出来，到设置「分层与清洗」改「章节标题正则」（比如标题是「197. 标题」就要能认这种写法），改完点「按当前设置重新分层」`;
+        if (ci.sourceChapters < ci.chapters * 0.5)
+            return `原文只认出 ${ci.sourceChapters} 章，译文 ${ci.chapters} 章：原文的章节标题多半没认出来，到设置「翻译、标题与插图」改「对照原文的章节标题规则」`;
+        if (big && big.targetChars > layerChars * 3)
+            return `「${big.target}」这一章有 ${big.targetChars} 字，多半是后面的章节标题没认出来，到设置「分层与清洗」改「章节标题正则」`;
+        return '';
+    }
+
+    /** 看每一章怎么对上的，借用「整理世界书」那个弹层显示 */
+    function openCompareView() {
+        if (!State.compareText) return toast('先导入对照原文', 'warning');
+        if (!State.engine) return toast('先选小说', 'warning');
+        const ci = State.engine.compareInfo();
+        if (!ci) return toast('还没分层', 'warning');
+        const odd = ci.pairs.filter((x) => x.odd).length;
+        const warn = [
+            chapterRuleHint(ci) ? `<div class="nim-warn-line">⚠️ ${esc(chapterRuleHint(ci))}</div>` : '',
+            ci.onlyTarget.length ? `<div class="nim-warn-line">⚠️ 译文这几章没找到原文，不校对：${esc(ci.onlyTarget.join('、'))}</div>` : '',
+            ci.onlySource.length ? `<div class="nim-warn-line">⚠️ 原文多出这几章：${esc(ci.onlySource.join('、'))}</div>` : '',
+            odd ? `<div class="nim-warn-line">⚠️ 标黄的 ${odd} 章字数比例和全书差很多，可能漏译了一大段，或者两边对错了章</div>` : '',
+        ].join('');
+        const rows = ci.pairs
+            .map((x) => `<div class="nim-cmp-row ${x.odd ? 'odd' : ''}"><span>${esc(x.source)}</span><span>${esc(x.target)}</span><span class="nim-muted">${x.sourceChars} → ${x.targetChars}</span></div>`)
+            .join('');
+        openWbt('对照原文的章节对齐', `<div class="nim-muted">原文 ${ci.sourceChapters} 章，译文 ${ci.chapters} 章，对上 ${ci.pairs.length} 章。左边原文、右边译文、最后是两边字数。对错了就到设置「翻译、标题与插图」改「对照原文的章节标题规则」，或到「分层与清洗」改章节标题正则。</div>${warn}<div class="nim-cmp-list">${rows}</div>`);
     }
 
     async function onGlossaryFile(file) {
@@ -3670,11 +3879,11 @@ onmessage = async (e) => {
                 ${ov.request ? `<div class="nim-muted">你的要求：${esc(ov.request)}</div>` : ''}
                 ${ov.idea ? `<div>${esc(ov.idea)}</div>` : ''}
                 ${ov.facts && ov.facts.length ? `<div class="nim-sub">新设定（全书生效）</div><ul>${ov.facts.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}
-                <div class="nim-row">${ov.facts && ov.facts.length ? `<button class="nim-btn sm ${ov.applied ? '' : 'primary'}" data-map-act="overall-facts" ${ov.applied ? 'disabled' : ''}>${ov.applied ? '新设定已加进事实账本' : '把新设定加进事实账本'}</button>` : ''}${ov.applied ? '<button class="nim-btn sm" data-map-act="ledger-open">看事实账本</button>' : ''}<button class="nim-btn sm ghost" data-map-act="overall-drop">不要这个方案</button></div>
+                <div class="nim-row">${ov.facts && ov.facts.length ? `<button class="nim-btn sm ${ov.applied ? '' : 'primary'}" data-map-act="overall-facts" ${ov.applied ? 'disabled' : ''}>${ov.applied ? '新设定已加进事实账本' : '把新设定加进事实账本'}</button>` : ''}${ov.applied ? '<button class="nim-btn sm" data-map-act="ledger-open">看事实账本</button>' : ''}<button class="nim-btn sm ghost" data-map-act="overall-drop">不要这个方案</button><button class="nim-btn sm ghost" data-map-act="clear-instr">清空各层改写指令</button></div>
                 ${ov.rounds && ov.rounds.length ? `<details class="nim-fold nim-subfold"><summary>已按你的意见改了 ${ov.rounds.length} 轮</summary><ol>${ov.rounds.map((f) => `<li>${esc(f)}</li>`).join('')}</ol></details>` : ''}
                 <div class="nim-field nim-mt"><label>对这个方案的意见（AI 按意见接着改）</label>
                   <textarea id="nim-map-overall-fb" class="nim-input nim-textarea" rows="3" placeholder="比如：沙耶香和主角的关系保留主仆，但要是她自愿的；第 3 层的改法太突兀，换个过渡">${esc(mapUi.overallFb || '')}</textarea>
-                  <div class="nim-row"><button class="nim-btn sm" data-map-act="overall-revise">按意见改方案</button><span class="nim-muted">改写点会换成新的一版</span></div></div>
+                  <div class="nim-row"><button class="nim-btn sm" data-map-act="overall-revise">按意见改方案</button><span class="nim-muted">改写点会换成新的一版；再采用时，上一版写进各层的改写指令会先撤掉</span></div></div>
               </div>`
             : '';
         const sg = plan.suggestions.length
@@ -4291,7 +4500,7 @@ onmessage = async (e) => {
             // 新设定没变就保持「已加进账本」；变了要重新加（加的时候会换掉旧的那几条）
             const sameFacts = ov && ov.applied && JSON.stringify(ov.facts) === JSON.stringify(r.facts);
             State.plan = {
-                ...State.plan,
+                ...PM.bumpPlanGen(State.plan, ov && (ov.points || [])),
                 overallReq: request,
                 overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (ov && ov.appliedFacts) || [] },
                 suggestions: r.points,
@@ -4331,18 +4540,35 @@ onmessage = async (e) => {
         toast(`加了 ${add.length} 条新设定进事实账本。正式处理时每层都会带上，原文和它冲突的地方会改写`, 'success');
     }
 
+    /** 采用时换掉了上一版方案写进去的指令，提示一句 */
+    function replacedNote(r) {
+        if (!r || (!r.layers.length && !r.kept)) return '';
+        const ls = r.layers.map((x) => x + 1);
+        const shown = ls.length > 6 ? `${ls.slice(0, 6).join('、')} 等 ${ls.length} 层` : ls.join('、');
+        return `${ls.length ? `；上一版方案写进第 ${shown} 层的改写指令已撤掉` : ''}${r.kept ? `；${r.kept} 条旧指令你手改过，没动，自己看一下有没有冲突` : ''}`;
+    }
+
+    /** 这条改写点是不是整体方案里的（是的话，换新一版方案时会被撤掉） */
+    function isOverallPoint(s) {
+        const ov = State.plan.overall;
+        if (!ov || !Array.isArray(ov.points)) return false;
+        const k = PM.pointKey(s);
+        return ov.points.some((x) => PM.pointKey(x) === k);
+    }
+
     function takeAllSuggestions() {
         const list = State.plan.suggestions || [];
         if (!list.length) return;
+        let first = null;
         for (const s of list) {
-            const lp = PM.layerPlan(State.plan, s.layer);
-            setPlanField(s.layer, { instruction: lp.instruction ? `${lp.instruction}\n${s.change}` : s.change });
-            if (s.resume !== null && s.resume !== undefined && s.resume >= s.layer) setPlanField(s.resume, { resume: true });
+            const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
+            State.plan = r.plan;
+            if (!first || (!first.layers.length && !first.kept)) first = r.replaced;
         }
         State.plan = { ...State.plan, suggestions: [] };
         savePlan();
         renderMap();
-        toast(`${list.length} 条改写点都写进了各层的改写指令`, 'success');
+        toast(`${list.length} 条改写点都写进了各层的改写指令${replacedNote(first)}`, 'success');
     }
 
     /** 「按意见改方案」旁边显示填了几层意见 */
@@ -4357,13 +4583,11 @@ onmessage = async (e) => {
     function takeSuggestion(k) {
         const s = State.plan.suggestions[k];
         if (!s) return;
-        const lp = PM.layerPlan(State.plan, s.layer);
-        setPlanField(s.layer, { instruction: lp.instruction ? `${lp.instruction}\n${s.change}` : s.change });
-        if (s.resume !== null && s.resume !== undefined && s.resume >= s.layer) setPlanField(s.resume, { resume: true });
-        State.plan = { ...State.plan, suggestions: State.plan.suggestions.filter((_, j) => j !== k) };
+        const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
+        State.plan = { ...r.plan, suggestions: r.plan.suggestions.filter((_, j) => j !== k) };
         savePlan();
         revealMapLayer(s.layer);
-        toast(`已写进第 ${s.layer + 1} 层的改写指令`, 'success');
+        toast(`已写进第 ${s.layer + 1} 层的改写指令${replacedNote(r.replaced)}`, 'success');
     }
 
     /** 从第 i 层到下一个标了接回的层（没有就只这一层）出新大纲 */
@@ -4502,6 +4726,16 @@ onmessage = async (e) => {
                 renderMap();
             } else if (act === 'sugg-take') takeSuggestion(Number(b.dataset.k));
             else if (act === 'sugg-all') takeAllSuggestions();
+            else if (act === 'clear-instr') {
+                const n = Object.keys(State.plan.layers || {}).filter((k) => PM.layerPlan(State.plan, Number(k)).instruction).length;
+                if (!n) return toast('各层都没有改写指令', 'info');
+                if (!confirm(`清空 ${n} 层的改写指令？（新大纲、插入、接回、跳过等不动；你手写的指令也会一起清掉）`)) return;
+                const r = PM.clearAllInstructions(State.plan);
+                State.plan = r.plan;
+                savePlan();
+                renderMap();
+                toast(`清空了 ${r.count} 层的改写指令`, 'success');
+            }
             else if (act === 'overall-facts') applyOverallFacts();
             else if (act === 'ledger-open') $('nim-ledger-edit').click();
             else if (act === 'overall-revise') {
@@ -5871,7 +6105,10 @@ onmessage = async (e) => {
                     const state = c.error ? `<div class="nim-alert danger">请求失败：${esc(c.error)}</div>` : c.problem ? `<div class="nim-alert warn">${esc(c.problem)}</div>` : '';
                     const req = c.request ? `<details class="nim-fold"><summary>发出去的内容</summary><pre class="nim-pre">${esc(c.request.map((m) => `【${m.role}】\n${m.content}`).join('\n\n'))}</pre></details>` : '';
                     const th = c.think ? `<details class="nim-fold"><summary>思考（${String(c.think).length} 字）</summary><pre class="nim-pre">${esc(c.think)}</pre></details>` : '';
-                    return `<details class="nim-fold"><summary>${esc(head)}</summary>${state}${req}${th}<pre class="nim-pre">${esc(c.raw || '')}</pre></details>`;
+                    // 正文请求有输出、又不是这层现在用的那次：可以直接拿来用（比如那次被误判失败了）
+                    const canUse = c.purpose === 'layer' && !c.error && c.raw && c.raw !== r.raw && r.status === 'done';
+                    const use = canUse ? `<div class="nim-row"><button class="nim-btn sm" data-use-call="${k}">用这次的输出当这层结果</button><span class="nim-muted">会重新检查一遍；能撤销，后面的层保留</span></div>` : '';
+                    return `<details class="nim-fold"><summary>${esc(head)}</summary>${state}${use}${req}${th}<pre class="nim-pre">${esc(c.raw || '')}</pre></details>`;
                 })
                 .join('') +
             `</details>`
@@ -6042,8 +6279,21 @@ onmessage = async (e) => {
             // 改动
             const failed = r.patchStats.failed || [];
             const failedPids = new Set(failed.map((f) => f.patch && f.patch.pid));
-            const patches = r.patchStats.rewritten ? [] : (r.parsed.patches || []).filter((x) => !failedPids.has(x.pid));
-            nChanges = patches.length + failed.length;
+            const failedSet = new Set(failed.map((f) => f.patch));
+            const allPatches = r.patchStats.rewritten ? [] : r.parsed.patches || [];
+            // 对照原文的校对改动单独列，能一条条撤销
+            const fixes = allPatches.map((x, k) => ({ x, k })).filter(({ x }) => x.fix && !failedSet.has(x) && !(failedPids.has(x.pid) && failed.some((f) => f.patch && f.patch.anchor === x.anchor && f.patch.text === x.text)));
+            const patches = allPatches.filter((x) => !x.fix && !failedPids.has(x.pid));
+            nChanges = patches.length + failed.length + fixes.length;
+            if (fixes.length) {
+                const live = fixes.filter(({ x }) => !x.reverted).length;
+                pChanges += `<div class="nim-sub">对照原文改的 ${fixes.length} 处${live < fixes.length ? `<span class="nim-muted">　撤销了 ${fixes.length - live} 处</span>` : ''}</div><div class="nim-muted">改错的点「撤销这条」换回原来的译文；撤销后还能用「撤销」按钮恢复。</div><div class="nim-chg-list">${fixes
+                    .map(({ x, k }) => {
+                        const was = x.op === 'replace' ? `<div class="nim-chg-where"><span class="nim-tag ${x.fix.type === '存疑句' ? 'blue' : x.fix.type === '不通顺' ? 'violet' : 'red'}">${esc(x.fix.type)}</span> 原来：<span class="nim-fix-old">${esc(x.anchor)}</span></div>` : `<div class="nim-chg-where"><span class="nim-tag orange">${esc(x.fix.type)}</span> 接在「${esc(String(x.anchor || '').slice(0, 40))}」后面补上</div>`;
+                        return `<div class="nim-chg ${x.reverted ? 'reverted' : ''}">${was}<div class="nim-chg-text">${esc(x.text)}</div>${x.fix.note ? `<div class="nim-muted">${esc(x.fix.note)}</div>` : ''}<div class="nim-row">${x.reverted ? '<span class="nim-muted">已撤销，正文里是原来的译文</span>' : `<button class="nim-btn sm ghost" data-revert-fix="${k}">撤销这条</button>`}</div></div>`;
+                    })
+                    .join('')}</div>`;
+            }
             if (r.patchStats.rewritten) pChanges += `<div class="nim-alert">这层是整层重新输出的（${r.patchStats.translated ? '翻译' : '剧情改写或整层模式'}），没有一条条的补丁。改了哪里看「正文」页的高亮${r.patchStats.addedChars ? `，比原文${r.patchStats.addedChars > 0 ? '多' : '少'} ${Math.abs(r.patchStats.addedChars)} 字` : ''}。</div>`;
             if (failed.length) {
                 const long = failed.filter((f) => /超过 \d+ 字/.test(f.reason)).length;
@@ -6214,10 +6464,12 @@ onmessage = async (e) => {
                 if (!(e.editing && e.editing.size)) State.stopped = false;
                 if (editMode) {
                     log(`按要求改第 ${i + 1} 层：${fb}`);
+                    await ensureOutputRules();
                     await runEdit(e.editLayer(i, fb, { keepLater }), i);
                     return;
                 }
                 log(`按要求重做第 ${i + 1} 层${keepLater ? '（保留后面的层）' : ''}：${fb}`);
+                await ensureOutputRules();
                 await runRedo(e.redoWithFeedback(i, fb, { keepLater }), i, '按要求重做');
             };
         const jsonBtn = $('nim-json-go');
@@ -6341,8 +6593,27 @@ onmessage = async (e) => {
                 collectFields();
                 State.stopped = false;
                 log(`用改过的提示词重做第 ${i + 1} 层${keepLater ? '（保留后面的层）' : ''}`);
+                await ensureOutputRules();
                 await runRedo(e.redoWithPrompt(i, p, { keepLater }), i, '用改过的提示词重做');
             };
+        document.querySelectorAll('[data-use-call]').forEach((b) => {
+            b.onclick = async () => {
+                if (e.running) return toast('正在处理中，先暂停再换', 'warning');
+                const k = Number(b.dataset.useCall);
+                if (!confirm(`用第 ${k + 1} 次请求的输出当第 ${i + 1} 层的结果？现在的结果可以用「撤销」换回来。`)) return;
+                collectFields();
+                State.stopped = false;
+                try {
+                    await e.adoptCall(i, k);
+                    log(`第 ${i + 1} 层改用第 ${k + 1} 次请求的输出`);
+                    toast(`第 ${i + 1} 层已改用第 ${k + 1} 次的输出`, 'success');
+                } catch (err) {
+                    toast(err.message || String(err), 'error');
+                }
+                saveProgress();
+                renderAll();
+            };
+        });
         document.querySelectorAll('[data-copy-failed]').forEach((b) => {
             b.onclick = () => {
                 const cur = e.results[i];
@@ -6369,6 +6640,19 @@ onmessage = async (e) => {
             b.onclick = () => {
                 if (!confirm('把这层「没放进去」的句子从列表里清掉？正文不变。')) return;
                 e.dropFailedPatches(i);
+                saveProgress();
+                renderAll();
+            };
+        });
+        document.querySelectorAll('[data-revert-fix]').forEach((b) => {
+            b.onclick = () => {
+                if (e.running) return toast('正在处理中，先暂停再改', 'warning');
+                try {
+                    e.revertFix(i, Number(b.dataset.revertFix));
+                } catch (err) {
+                    return toast(err.message, 'warning');
+                }
+                log(`第 ${i + 1} 层：撤销了一条校对改动`);
                 saveProgress();
                 renderAll();
             };
@@ -6448,6 +6732,7 @@ onmessage = async (e) => {
                 collectFields();
                 State.stopped = false;
                 log(`只重 roll 第 ${i + 1} 层，后面的层保留`);
+                await ensureOutputRules();
                 await runRedo(e.rerollLayer(i, { keepLater: true }), i, '重 roll');
             };
         $('nim-rerun').onclick = () => {
@@ -6475,10 +6760,12 @@ onmessage = async (e) => {
                 State.stopped = false;
                 if (State.settings.feedbackEditMode !== 'full') {
                     log(`按意见改第 ${i + 1} 层：${fb}`);
+                    await ensureOutputRules();
                     await runEdit(e.rejectSmart(fb), i);
                     return;
                 }
                 log(`按意见重做第 ${i + 1} 层`);
+                await ensureOutputRules();
                 const job = e.reject(fb);
                 renderButtons();
                 try {
@@ -7411,7 +7698,7 @@ onmessage = async (e) => {
             if (State.fileName) c.push(['字数', fmtNum(State.text.length)]);
             if (e) c.push(['层数', e.layers.length]);
             if (st && st.chapterUnit) c.push(['标题', `第X${st.chapterUnit}`]);
-            if (st) c.push(['翻译', st.translate ? '整本翻译' : '不需要']);
+            if (st) c.push(['翻译', st.translate ? '整本翻译' : State.compareText ? '对照原文校对' : '不需要']);
             if (State.images.length) c.push(['插图', `${State.images.length} 张`]);
             if (st && st.cleanedLines + st.repeatedLines + st.inlineAds) c.push(['清掉广告 ›', `${st.cleanedLines + st.repeatedLines + st.inlineAds} 处`, 'link']);
             if (st && st.emptyChapters.length) c.push(['空章 ›', `${st.emptyChapters.length} 章`, 'warn link toc']);
@@ -7437,6 +7724,16 @@ onmessage = async (e) => {
         const gSeed = (State.seedGlossary || []).length;
         const facts = currentLedgerRows();
         setRes('nim-res-ledger', facts.length, facts.length ? `${facts.length} 条${State.ledgerManual.length ? `，手动 ${State.ledgerManual.length} 条` : ''}` : '剧情改写后自动记录，也可以手动加');
+        const ci = State.compareText && e ? e.compareInfo() : null;
+        setRes(
+            'nim-res-cmp',
+            !!State.compareText,
+            !State.compareText
+                ? '小说是外文的中文译文时，导入外文原文，每层对照原文改误译、漏译和（）里拿不准的句子'
+                : ci
+                  ? `${State.compareName}：对上 ${ci.pairs.length} 章${ci.onlyTarget.length ? `，${ci.onlyTarget.length} 章没有原文` : ''}${ci.pairs.some((x) => x.odd) ? `，${ci.pairs.filter((x) => x.odd).length} 章字数可疑` : ''}`
+                  : `${State.compareName}，${State.compareText.length} 字`,
+        );
         setRes('nim-res-gloss', gSeed || gNow, gNow || gSeed ? `${gSeed} 条初始${gNow > gSeed ? `，已积累到 ${gNow} 条` : ''}` : st && st.translate ? '会边翻译边积累' : '翻译外文小说时用');
     }
 
@@ -7693,6 +7990,7 @@ onmessage = async (e) => {
             '术语表',
             `<button id="nim-gloss-edit" class="nim-btn sm">查看和编辑</button><button id="nim-gloss-nt" class="nim-btn sm">从小说翻译读取</button><label class="nim-btn sm">导入<input type="file" id="nim-gloss-file" accept=".json,.txt" hidden></label><button id="nim-gloss-clear" class="nim-btn ghost sm">清除</button>`,
         )}
+        ${res('nim-res-cmp', '', '对照原文（校对译文）', `<label class="nim-btn sm">导入<input type="file" id="nim-cmp-file" accept=".txt,.epub" hidden></label><button id="nim-cmp-view" class="nim-btn sm">看章节对齐</button><button id="nim-cmp-clear" class="nim-btn ghost sm">清除</button>`)}
         ${res('nim-res-ledger', '', '和原文不同的事实', `<button id="nim-ledger-edit" class="nim-btn sm">查看和编辑</button>`)}
         ${res('nim-res-layer', '', '分层与清洗', `<button id="nim-cleanlog" class="nim-btn sm">查看清掉的内容</button><button class="nim-btn sm" data-goto="nim-sec-file">设置</button>`)}
       </div>
@@ -7806,7 +8104,7 @@ onmessage = async (e) => {
           <div class="nim-field"><label>旧角色卡</label><select id="nim-carry-char" class="nim-input"></select></div>
           <div class="nim-field"><label>旧聊天</label><select id="nim-carry-chat" class="nim-input"></select></div>
           <label class="nim-check"><input type="checkbox" id="nim-carry-changed" checked><span class="nim-switch"></span><span>改过的段落也按大概位置搬<span class="nim-hint">不勾就只搬能对上原段落的图，改过的地方之后自己重画</span></span></label>
-          <div class="nim-row"><button id="nim-carry-load" class="nim-btn sm">读取并预览</button><label class="nim-btn sm">从文件选 .jsonl<input type="file" id="nim-carry-file" accept=".jsonl,.json" hidden></label><button id="nim-carry-clear" class="nim-btn ghost sm">不搬了</button></div>
+          <div class="nim-row"><button id="nim-carry-load" class="nim-btn sm">读取并预览</button><label class="nim-btn sm">从文件选 .jsonl<input type="file" id="nim-carry-file" accept=".jsonl,.json" hidden></label><button id="nim-carry-clear" class="nim-btn ghost sm">不搬了</button><button id="nim-carry-view" class="nim-btn sm" hidden>看按大概位置放的</button></div>
           <div id="nim-carry-info" class="nim-muted"></div>
         </div>
       </details>
@@ -8070,6 +8368,17 @@ select.nim-input{appearance:auto;}
 .nim-dot.done{background:var(--ok);}.nim-dot.running{background:var(--accent2);animation:nimPulse 1s infinite;}.nim-dot.failed{background:var(--bad);}.nim-dot.review{background:var(--warn);}
 @keyframes nimPulse{50%{opacity:.35;}}
 .nim-more{padding:6px 10px;font-size:11px;color:var(--muted);text-align:center;}
+.nim-fix-old{text-decoration:line-through;opacity:.75;}
+.nim-chg.reverted{opacity:.55;}
+.nim-warn-line{font-size:12px;color:var(--warn);margin-top:6px;}
+.nim-cmp-list{display:flex;flex-direction:column;font-size:12px;}
+.nim-carry-item{border-top:1px solid var(--line2);padding:8px 0;}
+.nim-carry-cols{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+.nim-carry-q{font-size:12px;opacity:.85;word-break:break-all;}
+.nim-carry-pin{font-size:12px;color:var(--accent2);margin:2px 0;}
+.nim-cmp-row{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;padding:5px 0;border-bottom:1px solid var(--line);}
+.nim-cmp-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-cmp-row.odd{color:var(--warn);}
 .nim-tag{font-size:10px;padding:1px 6px;border-radius:6px;background:var(--surface2);color:var(--muted);white-space:nowrap;}
 .nim-tag.red{background:rgba(240,100,100,.18);color:#ff9a9a;}.nim-tag.orange{background:rgba(242,180,65,.18);color:#ffcf75;}.nim-tag.blue{background:rgba(106,168,255,.18);color:#9cc5ff;}.nim-tag.violet{background:rgba(98,214,181,.18);color:#bdb3ff;}
 .nim-detail{padding:14px;max-height:620px;overflow-y:auto;}
@@ -8722,6 +9031,9 @@ button.nim-step:hover{background:var(--surface2);}
         onFile('nim-tpl2', onTemplateFile);
         onFile('nim-seed-wb', onWorldbookFile);
         onFile('nim-gloss-file', onGlossaryFile);
+        onFile('nim-cmp-file', onCompareFile);
+        on('nim-cmp-clear', 'click', clearCompare);
+        on('nim-cmp-view', 'click', openCompareView);
         onFile('nim-cfg-import', importConfig);
         onFile('nim-task-import', importTask);
         on('nim-prepare', 'click', prepareLayers);
@@ -8997,6 +9309,7 @@ button.nim-step:hover{background:var(--surface2);}
         });
         on('nim-carry-char', 'change', fillCarryChats);
         on('nim-carry-load', 'click', loadCarry);
+        on('nim-carry-view', 'click', openCarryView);
         $('nim-view-wb')?.addEventListener('toggle', (ev) => ev.target.open && renderViewWorldbook());
         $('nim-view-tb')?.addEventListener('toggle', (ev) => ev.target.open && renderViewTables());
         on('nim-view-wb-q', 'input', renderViewWorldbook);
@@ -9007,6 +9320,8 @@ button.nim-step:hover{background:var(--surface2);}
         on('nim-carry-clear', 'click', () => {
             Carry.source = null;
             Carry.label = '';
+            Carry.lastStats = null;
+            if ($('nim-carry-view')) $('nim-carry-view').hidden = true;
             carryInfo('不搬插图');
         });
         on('nim-rebuild', 'click', rebuildOnly);
