@@ -309,7 +309,7 @@
                 input.placeholder = srv.defaultRoot || '/storage/emulated/0/Download/小说导出';
             }
             el.textContent = root
-                ? `由酒馆后台写到「${root}/${novelFolderName()}/」，换小说会自动换到那本的文件夹，第一次导出时新建`
+                ? `由酒馆后台写到「${root}/${novelFolderName()}/」，换小说会自动换到那本的文件夹，第一次导出时新建；导出配置放在「配置」文件夹`
                 : `没填，导出照旧下载。在下面填主文件夹（比如 ${srv.defaultRoot}）点保存`;
             if (clr) clr.hidden = !root;
             return;
@@ -323,7 +323,7 @@
             return;
         }
         const h = await getExportDir();
-        el.textContent = h ? `导出到「${h.name}/${novelFolderName()}/」，换小说会自动换到那本的文件夹，第一次导出时新建` : '没选，导出照旧下载到浏览器的下载目录';
+        el.textContent = h ? `导出到「${h.name}/${novelFolderName()}/」，换小说会自动换到那本的文件夹，第一次导出时新建；导出配置放在「配置」文件夹` : '没选，导出照旧下载到浏览器的下载目录';
         if (clr) clr.hidden = !h;
     }
 
@@ -331,13 +331,15 @@
      * 导出一个文件：选了主文件夹就写进「主文件夹/小说名/」，否则照旧下载。
      * content 可以是 Promise（比如要先打包插图），先在点击的那一刻拿到写入权限，再等内容。
      */
-    async function saveExport(content, filename, mime = 'application/json') {
+    /** folder：放在主文件夹下的哪个子文件夹，默认当前小说名 */
+    async function saveExport(content, filename, mime = 'application/json', folder = null) {
+        const sub0 = folder || novelFolderName();
         const sroot = serverRoot();
         if (sroot && (await detectServer())) {
             try {
                 const data = await content;
                 const text = data instanceof Blob ? await data.text() : String(data);
-                const j = await serverPost('save', { root: sroot, folder: novelFolderName(), name: filename, content: text });
+                const j = await serverPost('save', { root: sroot, folder: sub0, name: filename, content: text });
                 return toast(`已存到「${j.path}」`, 'success');
             } catch (e) {
                 toast(`写不进导出文件夹（${e.message}），改为浏览器下载`, 'warning');
@@ -350,7 +352,7 @@
             let perm = root.queryPermission ? await root.queryPermission({ mode: 'readwrite' }) : 'granted';
             if (perm !== 'granted' && root.requestPermission) perm = await root.requestPermission({ mode: 'readwrite' });
             if (perm !== 'granted') throw new Error('浏览器没给这个文件夹的写入权限');
-            const sub = await root.getDirectoryHandle(novelFolderName(), { create: true });
+            const sub = await root.getDirectoryHandle(sub0, { create: true });
             const data = await content;
             const blob = data instanceof Blob ? data : new Blob([data], { type: `${mime};charset=utf-8` });
             const fh = await sub.getFileHandle(filename, { create: true });
@@ -2010,7 +2012,8 @@ onmessage = async (e) => {
         collectFields();
         const s = { ...State.settings };
         delete s.apiKey;
-        download(JSON.stringify(s, null, 2), '小说导入改写-配置.json');
+        // 配置不分小说，放进主文件夹下的「配置」文件夹
+        saveExport(JSON.stringify(s, null, 2), '小说导入改写-配置.json', 'application/json', '配置');
     }
 
     async function importConfig(file) {
