@@ -1846,6 +1846,11 @@ describe('运行引擎', () => {
     it('主人、少爷这类身份称谓不当成主角称呼，提示词里也让 AI 保留', () => {
         expect(C.isGenericTitle('主人')).toBe(true);
         expect(C.isGenericTitle('主人', ['主人'])).toBe(false);
+        // 前后加了修饰的身份称谓还是身份称谓；名字加后缀的不算
+        for (const t of ['小少爷', '我的主人', '主人大人', '好哥哥', '夫君', '爸爸', '老师们']) expect(C.isGenericTitle(t)).toBe(true);
+        for (const t of ['三哥', '小明', '张三君', '阿远', '路公子']) expect(C.isGenericTitle(t)).toBe(false);
+        expect(C.isGenericTitle('小少爷', ['小少爷'])).toBe(false);
+        expect(C.mergeAliases(['张三'], ['小少爷', '阿三'], { protagonistName: '张三', blacklist: ['阿三'] })).toEqual(['张三']);
         expect(C.mergeAliases(['张三'], ['主人', '少爷', '三哥'], { protagonistName: '张三' })).toEqual(['张三', '三哥']);
         expect(C.mergeAliases(['张三', '主人'], ['主人'], { protagonistName: '张三', keep: ['主人'] })).toEqual(['张三', '主人']);
         const s = { ...C.DEFAULT_SETTINGS, aliasReplaceBy: 'ai', protagonistName: '张三', aliasBlacklist: ['老张'] };

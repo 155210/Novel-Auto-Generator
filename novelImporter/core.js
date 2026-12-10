@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.7.1';
+    const VERSION = '1.7.2';
 
     // ============================================
     // 默认配置
@@ -2090,15 +2090,30 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
 
     /** 主人、少爷、师兄这类身份称谓：谁都可以被这么叫，不是名字，不换成 {{user}}（用户自己在「主角称呼」里填了的除外） */
     const GENERIC_TITLES = new Set(
-        ('主人 主人様 主人大人 ご主人様 ご主人 マスター master 少爷 少主 少东家 公子 小姐 大小姐 老爷 夫人 太太 先生 女士 大人 阁下 殿下 陛下 主上 主公 王爷 将军 ' +
-            '哥 哥哥 大哥 姐 姐姐 大姐 弟弟 妹妹 兄长 兄上 姐上 お兄ちゃん お兄様 お姉ちゃん お姉様 兄さん 姉さん 老公 老婆 亲爱的 宝贝 ' +
-            '师父 师傅 师尊 师兄 师姐 师弟 师妹 老师 先生 学长 学姐 前辈 先辈 学弟 学妹 同学 队长 团长 会长 社长 老板 店长 指挥官 提督 博士 医生 ' +
-            '少年 少女 那人 那家伙 这家伙 他 她 你 您 我 主角 男主 女主').split(/\s+/).filter(Boolean)
+        ('主人 主人様 主人大人 ご主人様 ご主人 ご主人さま 旦那 旦那様 マスター master 少爷 少主 少东家 公子 小姐 大小姐 老爷 夫人 太太 先生 女士 大人 阁下 殿下 陛下 主上 主公 主君 主子 王爷 将军 ' +
+            '皇上 圣上 皇帝 国王 女王 大王 王上 王子 公主 太子 世子 父皇 母后 皇兄 皇弟 王兄 领主 城主 ' +
+            '哥 哥哥 大哥 姐 姐姐 大姐 弟 弟弟 妹 妹妹 兄长 兄上 姐上 兄貴 お兄ちゃん お兄様 お姉ちゃん お姉様 兄さん 姉さん 欧尼酱 尼桑 表哥 表姐 表弟 表妹 堂哥 堂姐 堂弟 堂妹 ' +
+            '爸 妈 爸爸 妈妈 父亲 母亲 爹 娘 爹爹 娘亲 儿子 女儿 孩子 叔叔 阿姨 伯伯 伯父 伯母 舅舅 姑姑 爷爷 奶奶 外公 外婆 ' +
+            '老公 老婆 亲爱的 宝贝 宝宝 相公 夫君 郎君 官人 娘子 爱人 达令 darling あなた 貴方 ' +
+            '师父 师傅 师尊 师兄 师姐 师弟 师妹 老师 学长 学姐 前辈 先辈 先輩 学弟 学妹 同学 senpai sensei ' +
+            '队长 团长 会长 社长 老板 店长 掌柜 指挥官 提督 博士 医生 教授 教练 校长 班长 部长 组长 课长 主任 经理 总裁 老大 头儿 长官 司令 元帅 警官 同志 ' +
+            '宗主 掌门 教主 盟主 族长 村长 道友 施主 恩公 恩人 少侠 大侠 兄台 贤弟 兄弟 哥们 客人 客官 ' +
+            '少年 少女 姑娘 小哥 小子 小伙子 年轻人 大叔 大爷 大娘 那人 那家伙 这家伙 他 她 你 您 我 君 お前 主角 男主 女主').split(/\s+/).filter(Boolean)
     );
+    // 「小少爷」「我的主人」「主人大人」「好哥哥」：前后加了修饰的身份称谓，还是身份称谓
+    const TITLE_PREFIXES = ['我的', '我家', '咱家', '亲爱的', '尊敬的', '这位', '那位', '小', '老', '大', '好', '臭', '傻', '笨'];
+    const TITLE_SUFFIXES = ['大人', '殿下', '阁下', '様', '样', 'さま', 'さん', '们', '啊', '呀'];
     function isGenericTitle(a, keep = []) {
         const t = String(a || '').trim();
         if (!t || (keep || []).map((x) => String(x).trim()).includes(t)) return false;
-        return GENERIC_TITLES.has(t) || GENERIC_TITLES.has(t.toLowerCase());
+        const has = (x) => !!x && (GENERIC_TITLES.has(x) || GENERIC_TITLES.has(x.toLowerCase()));
+        if (has(t)) return true;
+        const heads = [t, ...TITLE_PREFIXES.filter((p) => t.startsWith(p) && t.length > p.length).map((p) => t.slice(p.length))];
+        for (const h of heads) {
+            if (has(h)) return true;
+            for (const suf of TITLE_SUFFIXES) if (h.endsWith(suf) && has(h.slice(0, -suf.length))) return true;
+        }
+        return false;
     }
 
     function mergeAliases(current, incoming, opts = {}) {

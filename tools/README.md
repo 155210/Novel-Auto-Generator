@@ -63,7 +63,7 @@ NODE_PATH=$(npm root -g) node tools/e2e-multi-book.mjs
 BG=0 NODE_PATH=$(npm root -g) node tools/e2e-multi-book.mjs   # 关掉「用独立线程接收回复」再测一遍
 ```
 
-期望输出：`多本小说端到端测试：通过 84，失败 0`
+期望输出：`多本小说端到端测试：通过 92，失败 0`
 
 ---
 
