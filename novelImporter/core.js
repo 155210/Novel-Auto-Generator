@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.6.40';
+    const VERSION = '1.6.41';
 
     // ============================================
     // 默认配置
@@ -4340,7 +4340,7 @@ ${blocks}`;
         }
 
         /** 「只改这几处」的提示词：带上这层定稿正文（每段标段号）和修改意见，让 AI 自己找出要改的段落 */
-        function buildEditPrompt(i, feedback) {
+        function buildEditPrompt(i, feedback, opts = {}) {
             const s = { ...DEFAULT_SETTINGS, ...settings };
             const r = E.results[i];
             const layer = E.layers[i];
@@ -4387,6 +4387,8 @@ ${blocks}`;
                 .filter(Boolean);
             // 翻译的层带上原文：改译文时对照原文，不凭空编
             if (tr) parts.push(`## 本层原文（只用来对照，改译文要忠于原文和上面的改写安排，不要编原文和意见里都没有的内容）\n<原文>\n${layer.paras.map((p) => p.text).join('\n')}\n</原文>`);
+            // 用户勾了「带上原文」：补丁、改写过的层也把原著这层原样给 AI 对照（比如要把改坏的地方改回原文）
+            else if (opts.withSource) parts.push(`## 本层原著原文（只用来对照：修改意见要求「照原文」「改回原文」时以这里为准；改的仍是下面的定稿，段号用定稿的 [E段号]）\n<原文>\n${layer.paras.map((p) => p.text).join('\n')}\n</原文>`);
             parts.push(`## 本层定稿正文（第 ${i + 1} 层，每段前面的 [E段号] 只是编号，不是正文）\n<定稿>\n${paras.map((t, k) => `[E${k + 1}] ${t}`).join('\n')}\n</定稿>`);
             if (r.parsed && r.parsed.summary) parts.push(`## 本层现在的摘要\n${r.parsed.summary}`);
             if (curTags.length) parts.push(`## 本层现在的其他标签\n${curTags.join('\n')}`);
@@ -4466,7 +4468,7 @@ ${blocks}`;
         async function editLayerInner(i, feedback, opts) {
             const old = E.results[i];
             if (!old || old.status !== 'done' || !old.finalParas) throw new Error('这一层还没完成');
-            const { prompt, paras, extras, wbNames } = buildEditPrompt(i, feedback);
+            const { prompt, paras, extras, wbNames } = buildEditPrompt(i, feedback, { withSource: !!opts.withSource });
             const messages = buildMessages(prompt);
             const r = { ...old, calls: (old.calls || []).slice(), tokens: old.tokens ? { ...old.tokens } : undefined };
             // 这次给 AI 看过全文的条目也算，回的完整版可以整条替换
@@ -4591,11 +4593,11 @@ ${blocks}`;
         }
 
         /** 审阅里按意见改：照设置先只改相关段落，或者整层重做 */
-        async function rejectSmart(feedback) {
+        async function rejectSmart(feedback, opts = {}) {
             const i = E.reviewing;
             if (i === null) return null;
             if (settings.feedbackEditMode === 'full') return { mode: 'full', result: await reject(feedback) };
-            return editLayer(i, feedback, { review: true });
+            return editLayer(i, feedback, { review: true, withSource: !!opts.withSource });
         }
 
         /** 只重 roll 第 i 层（同样的提示词再要一次），默认保留后面的层 */
