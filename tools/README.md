@@ -51,6 +51,22 @@ node tools/run-tests.mjs memoryHistoryDB    # 跳过文件名含该关键词的
 
 ---
 
+### e2e-multi-book.mjs · 多本小说端到端测试（可选）
+
+在真的浏览器里把「小说导入改写」跑起来，接一个假的 AI 接口，同时处理三本小说（两本同时跑、一本排队、其中一本每层停下审阅、一本中途停止再继续），然后核对每本书的正文、世界书、表格、日志、实时输出里只有它自己的内容，刷新页面后各书的结果一模一样。
+
+和上面三个不同，这个要装 playwright 和 Chrome，平时不需要跑；改了 `novelImporter/ui.js` 里和书架、进度保存、后台运行有关的地方再跑：
+
+```bash
+npm i -g playwright
+NODE_PATH=$(npm root -g) node tools/e2e-multi-book.mjs
+BG=0 NODE_PATH=$(npm root -g) node tools/e2e-multi-book.mjs   # 关掉「用独立线程接收回复」再测一遍
+```
+
+期望输出：`多本小说端到端测试：通过 80，失败 0`
+
+---
+
 ## 关于 node_modules
 
 包根目录的 `node_modules/` 里只有两个东西，都是我手写的替身，不是从 npm 装的：

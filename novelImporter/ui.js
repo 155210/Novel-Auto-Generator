@@ -12,6 +12,10 @@
     const ST = window.NovelImporterST;
     const DB_NAME = 'NovelImporterDB';
     const STORE = 'task';
+    // 每本书的进度存在 book:编号，书架卡片的信息存在 meta:编号；'current' 是只能存一本书的老版本留下的
+    const BOOK_PREFIX = 'book:';
+    const META_PREFIX = 'meta:';
+    const LEGACY_KEY = 'current';
     const SETTINGS_KEY = 'novelImporterSettings';
 
     const API_DEFAULTS = {
@@ -51,7 +55,93 @@
         bgReceive: true,
     };
 
+    // ============================================
+    // 多本小说：每本书一份独立的状态（createInstance），互不相通
+    // ============================================
+    // 同一个页面里可以同时处理几本小说。为了保证每本书的正文、世界书、表格、剧情地图绝不串到别的书里，
+    // 下面整个界面逻辑都包在 createInstance 里：每本书调用一次，各有各的 State、引擎、定时器、请求。
+    // 所有书共用的只有 Shared 里这几样（数据库连接、导出文件夹、后台保活、接口设置）。
+    // （为了不让整份文件的缩进都变一遍，createInstance 里面的代码没有再多缩进一层。）
+
+    /** 所有小说共用的设置：接口、模型、预设方案库这些。除此以外的设置都跟着书走 */
+    const GLOBAL_KEYS = [
+        'apiEndpoint', 'apiKey', 'apiModel', 'apiModels', 'temperature', 'maxTokens', 'apiTimeout', 'reasoningEffort', 'extraBody',
+        'keepAlive', 'keepAliveStrong', 'bgReceive', 'netRetries',
+        'mapScanModel', 'mapScanEndpoint', 'mapScanKey', 'mapConcurrency', 'mapPriceIn', 'mapPriceOut',
+        'presetLibrary', 'wbDefaultEntries',
+    ];
+    const GLOBAL_KEY_SET = new Set(GLOBAL_KEYS);
+    /** 新书不从上一本书那里继承的设置：主角原名、主角别名、不替换的称呼、清洗时特意留下的行 */
+    const NEW_BOOK_RESET = ['protagonistName', 'protagonistAliases', 'aliasBlacklist', 'cleanKeep'];
+    const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+
+    const Shared = {
+        db: null,
+        exportDir: undefined,
+        exportServer: undefined,
+        keepAlive: null,
+        /** 共用设置现在的值（给后台保活用）：由书架那边指过来 */
+        settings: () => null,
+        /** 写到所有打开着的书的日志里（后台保活这类不属于哪一本书的消息） */
+        log: (msg) => console.log(`[NovelImporter] ${msg}`),
+    };
+
+    function sharedOpenDB() {
+        return new Promise((resolve, reject) => {
+            if (Shared.db) return resolve(Shared.db);
+            const req = indexedDB.open(DB_NAME, 1);
+            req.onupgradeneeded = (e) => e.target.result.createObjectStore(STORE, { keyPath: 'key' });
+            req.onsuccess = (e) => resolve((Shared.db = e.target.result));
+            req.onerror = (e) => reject(e.target.error);
+        });
+    }
+
+    /** 读设置里存的那一份（所有书共用的部分 + 新书的初始值） */
+    function readStoredSettings() {
+        try {
+            const raw = localStorage.getItem(SETTINGS_KEY);
+            if (raw) return JSON.parse(raw);
+        } catch (e) {
+            /* 用默认值 */
+        }
+        return null;
+    }
+
+    /** 只留跟着书走的那部分设置 */
+    function bookSettingsOf(settings) {
+        const out = {};
+        for (const k of Object.keys(settings || {})) if (!GLOBAL_KEY_SET.has(k)) out[k] = settings[k];
+        return clone(out);
+    }
+
+    /**
+     * 一本书的全部界面逻辑和状态。ctx：{ id, hub }。
+     * hub 是书架（见文件末尾），实例通过它知道自己现在是不是正显示在屏幕上、排队等名额、通知进度变化。
+     */
+    function createInstance(ctx) {
+    const hub = ctx.hub;
+    // 这本书没显示在屏幕上时（在后台跑，或者屏幕上是另一本书、书架），按「窗口关了」处理：
+    // 查不到任何界面元素。这样后台的书绝不会把自己的内容画到正在看的那本书的界面里。
+    const realDocument = window.document;
+    const shown = () => hub.isShown(ctx.id);
+    const scopedDoc = {
+        getElementById: (id) => (shown() ? realDocument.getElementById(id) : null),
+        querySelector: (sel) => (shown() ? realDocument.querySelector(sel) : null),
+        querySelectorAll: (sel) => (shown() ? realDocument.querySelectorAll(sel) : []),
+    };
+    // eslint-disable-next-line no-shadow
+    const document = new Proxy(realDocument, {
+        get(target, prop) {
+            if (Object.prototype.hasOwnProperty.call(scopedDoc, prop)) return scopedDoc[prop];
+            const v = target[prop];
+            return typeof v === 'function' ? v.bind(target) : v;
+        },
+    });
+
     const State = {
+        bookId: ctx.id,
+        logLines: [], // 这本书的日志（窗口关着、在后台跑时也记着，打开时补上）
+        queued: false, // 点了开始，在等「同时最多跑几本」的名额
         settings: null, // 模块设置 + API 设置
         text: '',
         fileName: '',
@@ -74,7 +164,6 @@
         meta: { cardName: '', worldName: '', avatar: '', description: '', scenario: '' },
         selected: null,
         stream: '',
-        db: null,
         importing: false,
     };
 
@@ -91,6 +180,8 @@
     }
 
     function toast(msg, type = 'info') {
+        // 这本书没显示在屏幕上：提示前面带上书名，免得以为是正在看的那本
+        if (!shown() && State.fileName) msg = `《${baseName()}》${msg}`;
         if (window.toastr && window.toastr[type]) window.toastr[type](msg);
         else console.log(`[NovelImporter] ${msg}`);
     }
@@ -140,7 +231,7 @@
     }
 
     async function kvPut(key, value) {
-        const db = await openDB();
+        const db = await sharedOpenDB();
         await new Promise((res, rej) => {
             const tx = db.transaction([STORE], 'readwrite');
             if (value === null) tx.objectStore(STORE).delete(key);
@@ -152,7 +243,7 @@
 
     async function kvGet(key) {
         try {
-            const db = await openDB();
+            const db = await sharedOpenDB();
             return await new Promise((res) => {
                 const req = db.transaction([STORE], 'readonly').objectStore(STORE).get(key);
                 req.onsuccess = () => res(req.result ? req.result.value : null);
@@ -166,8 +257,8 @@
     /** 选过的主文件夹句柄存在 IndexedDB 里，刷新后还在（浏览器可能要再点一次「允许」） */
     async function getExportDir() {
         if (!canPickDir()) return null;
-        if (State.exportDir === undefined) State.exportDir = (await kvGet('exportDir')) || null;
-        return State.exportDir;
+        if (Shared.exportDir === undefined) Shared.exportDir = (await kvGet('exportDir')) || null;
+        return Shared.exportDir;
     }
 
     async function pickExportDir() {
@@ -178,7 +269,7 @@
         }
         try {
             const h = await window.showDirectoryPicker({ id: 'nim-export', mode: 'readwrite' });
-            State.exportDir = h;
+            Shared.exportDir = h;
             await kvPut('exportDir', h);
             toast(`导出主文件夹：${h.name}`, 'success');
         } catch (e) {
@@ -189,7 +280,7 @@
     }
 
     async function clearExportDir() {
-        State.exportDir = null;
+        Shared.exportDir = null;
         setServerRoot('');
         try {
             await kvPut('exportDir', null);
@@ -212,15 +303,15 @@
 
     /** 插件在不在：{ defaultRoot } 或 false；结果缓存，装好后刷新页面才重新查 */
     async function detectServer() {
-        if (State.exportServer !== undefined) return State.exportServer;
+        if (Shared.exportServer !== undefined) return Shared.exportServer;
         try {
             const r = await fetch('/api/plugins/novel-export/ping', { cache: 'no-cache' });
             const j = r.ok ? await r.json() : null;
-            State.exportServer = j && j.ok ? j : false;
+            Shared.exportServer = j && j.ok ? j : false;
         } catch (e) {
-            State.exportServer = false;
+            Shared.exportServer = false;
         }
-        return State.exportServer;
+        return Shared.exportServer;
     }
 
     function serverRoot() {
@@ -444,26 +535,51 @@
         return out;
     }
 
+    /** 新书的初始设置：设置里存的那一份（共用的部分 + 上次保存时的其余设置）。这本书自己的设置在恢复进度时再盖上去 */
     function loadSettings() {
-        const d = defaultSettings();
-        try {
-            const raw = localStorage.getItem(SETTINGS_KEY);
-            if (raw) {
-                State.settings = withDefaults(JSON.parse(raw));
-                return;
-            }
-        } catch (e) {
-            /* 用默认值 */
+        const saved = readStoredSettings();
+        State.settings = saved ? withDefaults(saved) : defaultSettings();
+        // 这几项说的是「上一本书」的主角和它那份正文，新书不能照搬（照搬了会拿别的书的主角名去换这本的正文）。
+        // 这本书自己存过设置的话，恢复进度时会盖回来；从老版本搬过来的那一本保持原样
+        if (!ctx.legacy) {
+            const d = defaultSettings();
+            for (const k of NEW_BOOK_RESET) State.settings[k] = d[k];
         }
-        State.settings = d;
     }
 
+    /**
+     * 存设置：整份写进 localStorage（共用的部分所有书都读它；其余部分只当新书的初始值），
+     * 共用的部分马上同步给其他打开着的书，跟着书走的部分随这本书的进度一起存。
+     */
     function saveSettings() {
         try {
             localStorage.setItem(SETTINGS_KEY, JSON.stringify(State.settings));
         } catch (e) {
             /* 存不了就算了 */
         }
+        hub.globalsChanged(ctx.id, State.settings);
+        if (State.text || State.engine) saveProgress();
+    }
+
+    /** 别的书改了共用设置（接口、模型……）：这本书跟着换，自己的设置不动 */
+    function applyGlobals(from) {
+        if (!State.settings || !from) return;
+        for (const k of GLOBAL_KEYS) {
+            if (!(k in from)) continue;
+            State.settings[k] = clone(from[k]);
+            if (State.engine) State.engine.settings[k] = clone(from[k]);
+        }
+    }
+
+    /** 把另一本书的设置抄过来（只抄跟着书走的部分）；已经分好的层不变 */
+    function applyBookSettings(from) {
+        State.settings = withDefaults({ ...State.settings, ...bookSettingsOf(from) });
+        fillFields();
+        collectFields();
+        renderPreset();
+        renderCategories();
+        fillMapFields();
+        renderAll();
     }
 
     // 界面字段定义：type 为 text/number/textarea/check/select/lines/json
@@ -791,9 +907,11 @@
 
     function fieldHtml(f) {
         const id = `nim-f-${f.key.replace(/\./g, '-')}`;
+        // 所有小说共用的设置在名字后面标出来，其余的只管现在这本
+        const shared = GLOBAL_KEY_SET.has(f.key) ? ' <span class="nim-shared-tag" title="所有小说共用，改了每本都生效">共用</span>' : '';
         if (f.type === 'check') {
             const hint = f.hint ? `<span class="nim-hint">${esc(f.hint)}</span>` : '';
-            return `<label class="nim-check"><input type="checkbox" id="${id}" data-key="${f.key}" data-type="check"><span class="nim-switch"></span><span>${esc(f.label)}${hint}</span></label>`;
+            return `<label class="nim-check"><input type="checkbox" id="${id}" data-key="${f.key}" data-type="check"><span class="nim-switch"></span><span>${esc(f.label)}${shared}${hint}</span></label>`;
         }
         const hint = f.hint ? ` <span class="nim-hint">${esc(f.hint)}</span>` : '';
         let input;
@@ -810,8 +928,8 @@
         const btn = f.button ? ` <button type="button" class="nim-btn ghost sm" id="${f.button.id}">${esc(f.button.label)}</button>` : '';
         const seg = f.type === 'select' && SEG_LABELS[f.key];
         if (seg)
-            return `<div class="nim-field wide nim-field-seg"><label>${esc(f.label)}${hint}</label><div class="nim-segc" data-seg-for="${id}" role="group" aria-label="${esc(f.label)}">${Object.keys(seg).map((v) => `<button type="button" data-v="${esc(v)}">${esc(seg[v])}</button>`).join('')}</div><div class="nim-hint nim-seg-exp"></div><div class="nim-seg-src">${input}</div></div>`;
-        return `<div class="nim-field${wide || f.wide ? ' wide' : ''}"><label for="${id}">${esc(f.label)}${hint}${reset}${btn}</label>${input}</div>`;
+            return `<div class="nim-field wide nim-field-seg"><label>${esc(f.label)}${shared}${hint}</label><div class="nim-segc" data-seg-for="${id}" role="group" aria-label="${esc(f.label)}">${Object.keys(seg).map((v) => `<button type="button" data-v="${esc(v)}">${esc(seg[v])}</button>`).join('')}</div><div class="nim-hint nim-seg-exp"></div><div class="nim-seg-src">${input}</div></div>`;
+        return `<div class="nim-field${wide || f.wide ? ' wide' : ''}"><label for="${id}">${esc(f.label)}${shared}${hint}${reset}${btn}</label>${input}</div>`;
     }
 
     function fillFields() {
@@ -900,7 +1018,8 @@
     // 手机上页面切到后台后，浏览器会把定时器和网络请求放慢甚至暂停，有的系统还会把整个应用冻住，
     // 挂机处理到一半就断了。正在出声的页面不会被这样对待，所以有请求在跑时放一段听不见的低频声音
     // （30Hz、音量约千分之二）。用 Web Audio 而不是 <audio>：不抢音频焦点，不会打断正在放的音乐。
-    const KeepAlive = (() => {
+    const KeepAlive = Shared.keepAlive || (Shared.keepAlive = (() => {
+        const document = realDocument; // 保活不属于哪一本书，直接用页面本身
         let ctx = null;
         let media = null; // 「加强」模式用的 <audio>
         let users = 0;
@@ -909,8 +1028,10 @@
         let lastBeat = 0;
         let hiddenAt = 0;
         let told = ''; // 上次在日志里报的状态，变了才再报
-        const enabled = () => !!State.settings && State.settings.keepAlive !== false;
-        const strong = () => enabled() && !!State.settings.keepAliveStrong;
+        // 共用设置由书架给（哪本书建的这个对象不重要，那本书之后可能被删掉）
+        const enabled = () => !!Shared.settings() && Shared.settings().keepAlive !== false;
+        const strong = () => enabled() && !!Shared.settings().keepAliveStrong;
+        const log = (msg) => Shared.log(msg);
 
         // 另外两种浏览器认的「这个页面有事在忙，别停」的信号：占着一把 Web Lock、开着一个 WebRTC 连接对象
         let lockRelease = null;
@@ -1049,7 +1170,7 @@
             document.addEventListener(
                 'pointerdown',
                 () => {
-                    if (!enabled() || (users === 0 && !document.getElementById('nim-modal'))) return;
+                    if (!enabled() || (users === 0 && !document.querySelector('#nim-modal, #nim-shelf'))) return;
                     open();
                     resume();
                     playMedia();
@@ -1088,7 +1209,7 @@
             },
             active: running,
         };
-    })();
+    })());
 
     /** 流式调用，超时按「多久没收到新数据」算 */
     // 有的中转站不认 stream_options，报错一次后就不再带
@@ -1530,25 +1651,37 @@ onmessage = async (e) => {
     // 断点续传（IndexedDB）
     // ============================================
 
-    function openDB() {
-        return new Promise((resolve, reject) => {
-            if (State.db) return resolve(State.db);
-            const req = indexedDB.open(DB_NAME, 1);
-            req.onupgradeneeded = (e) => e.target.result.createObjectStore(STORE, { keyPath: 'key' });
-            req.onsuccess = (e) => resolve((State.db = e.target.result));
-            req.onerror = (e) => reject(e.target.error);
-        });
+    /** 书架上这本书那张卡片要显示的东西：和进度一起存，书架不用把每本书的全部内容读出来 */
+    function bookMeta() {
+        const e = State.engine;
+        const results = e ? e.results : [];
+        return {
+            id: ctx.id,
+            name: baseName(),
+            chars: State.text.length,
+            total: e ? e.layers.length : 0,
+            done: results.filter((r) => r && r.status === 'done').length,
+            reviewing: e && e.reviewing !== null ? e.reviewing : null,
+            failed: results.some((r) => r && r.status === 'failed'),
+            time: Date.now(),
+        };
     }
 
+    /** 每本书存在自己的位置（book:书的编号），和别的书互不覆盖；书架卡片的信息（meta:编号）在同一次写入里一起存 */
     async function dbPut(value) {
+        if (ctx.dead) return; // 这本书已经从书架删掉了
         try {
-            const db = await openDB();
+            const db = await sharedOpenDB();
+            const meta = bookMeta();
             await new Promise((res, rej) => {
                 const tx = db.transaction([STORE], 'readwrite');
-                tx.objectStore(STORE).put({ key: 'current', value, time: Date.now() });
+                tx.objectStore(STORE).put({ key: BOOK_PREFIX + ctx.id, value, time: Date.now() });
+                tx.objectStore(STORE).put({ key: META_PREFIX + ctx.id, value: meta, time: Date.now() });
                 tx.oncomplete = res;
                 tx.onerror = () => rej(tx.error);
+                tx.onabort = () => rej(tx.error);
             });
+            State.saved = true;
         } catch (e) {
             log(`保存进度失败：${e.message}`);
         }
@@ -1556,9 +1689,10 @@ onmessage = async (e) => {
 
     async function dbGet() {
         try {
-            const db = await openDB();
+            const db = await sharedOpenDB();
             return await new Promise((res) => {
-                const req = db.transaction([STORE], 'readonly').objectStore(STORE).get('current');
+                // 搬老版本进度时（ctx.legacy）读老位置，之后都读写这本书自己的位置
+                const req = db.transaction([STORE], 'readonly').objectStore(STORE).get(ctx.legacy ? LEGACY_KEY : BOOK_PREFIX + ctx.id);
                 req.onsuccess = () => res(req.result ? req.result.value : null);
                 req.onerror = () => res(null);
             });
@@ -1569,6 +1703,9 @@ onmessage = async (e) => {
 
     function snapshot() {
         return {
+            bookId: ctx.id,
+            // 跟着这本书走的设置（接口、模型这些共用的不在里面）
+            settings: bookSettingsOf(State.settings),
             text: State.text,
             fileName: State.fileName,
             tableTemplate: State.tableTemplate,
@@ -1590,12 +1727,47 @@ onmessage = async (e) => {
 
     let saveTimer = null;
     function saveProgress() {
+        hub.bookChanged(ctx.id);
+        // 还没选小说的空书不存，免得书架上多出一张空卡片
+        if (!State.text && !State.engine) return;
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => dbPut(snapshot()), 300);
+        saveTimer = setTimeout(() => {
+            saveTimer = null;
+            dbPut(snapshot());
+        }, 300);
+    }
+
+    /** 有还没写进去的进度就马上写（离开这本书、关页面前用） */
+    async function flushSave() {
+        if (!saveTimer) return;
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        await dbPut(snapshot());
+    }
+
+    /** 建好实例后读一次：先取设置，再把这本书存着的进度（连同它自己的设置）恢复出来 */
+    async function load() {
+        if (State.loaded) return;
+        State.loaded = true;
+        loadSettings();
+        const snap = await dbGet();
+        if (snap && (snap.text || snap.engine)) {
+            restoreSnapshot(snap);
+            State.saved = true;
+            log(`已恢复上次的任务：${State.fileName}`);
+        }
     }
 
     function restoreSnapshot(snap) {
         if (!snap) return;
+        // 这本书自己的设置要在重建引擎之前盖上去；老版本存的进度里没有这一项，就用设置里现在的
+        if (snap.settings && typeof snap.settings === 'object') State.settings = withDefaults({ ...State.settings, ...bookSettingsOf(snap.settings) });
+        else if (!ctx.legacy && snap.engine && snap.engine.settings) {
+            // 老版本导出的任务进度：没有单独存设置，就用引擎里记着的那份（分层用的那几项界面上照现在的显示）
+            const old = bookSettingsOf(snap.engine.settings);
+            for (const k of ['layerChars', 'chapterRegex', 'adPatterns', 'protagonistGuess']) delete old[k];
+            State.settings = withDefaults({ ...State.settings, ...old });
+        }
         State.text = snap.text || '';
         State.fileName = snap.fileName || '';
         State.tableTemplate = snap.tableTemplate || null;
@@ -1709,14 +1881,22 @@ onmessage = async (e) => {
             if ($('nim-modal')) {
                 switchTab('run');
                 openDetail(true);
+            } else {
+                // 窗口关着，或者屏幕上是别的书：记下要去处理页，并提醒一声（提示会带上书名）
+                State.tab = 'run';
+                toast(`第 ${p.index + 1} 层写完了，等你审阅`, 'info');
             }
+        } else if (type === 'run-blocked') {
+            if (!shown()) toast(`第 ${p.index + 1} 层失败，停下了：${String(p.error || '').slice(0, 80)}`, 'warning');
         } else if (type === 'error') log(`出错：${p.error}`);
         renderAll();
+        hub.bookChanged(ctx.id);
     }
 
     /** 正在处理时不能把引擎换掉：旧的还在后台调 API 花钱，结果却没地方放 */
     function runningBlock(what) {
-        if (!(State.engine && State.engine.running)) return false;
+        // 排队等名额的时候也算：轮到了就要开跑，这时候不能把引擎换掉
+        if (!(State.engine && State.engine.running) && !State.queued) return false;
         toast(`正在处理中，先点「停止」再${what}`, 'warning');
         return true;
     }
@@ -1725,7 +1905,7 @@ onmessage = async (e) => {
         if (!State.text) return toast('请先选择小说文件', 'warning');
         if (runningBlock('重新分层')) return;
         if (State.engine && State.engine.results.some((r) => r && r.status === 'done')) {
-            if (!confirm('重新分层会清空已处理的结果，确定吗？')) return;
+            if (!ask('重新分层会清空已处理的结果，确定吗？')) return;
         }
         collectFields();
         State.engine = makeEngine();
@@ -1743,28 +1923,56 @@ onmessage = async (e) => {
         renderAll();
     }
 
+    /** 确认框：这本书没显示在屏幕上时（从书架点的开始）带上书名，免得不知道问的是哪本 */
+    function ask(msg) {
+        return confirm(shown() || !State.fileName ? msg : `《${baseName()}》\n${msg}`);
+    }
+
     async function start() {
+        if (State.queued) return; // 已经在排队了
         if (!State.engine) await prepareLayers();
         if (!State.engine) return;
         if (!collectFields()) return toast('有 JSON 格式不对的设置（红框）', 'error');
         if (!State.settings.apiEndpoint || !State.settings.apiModel) return toast('请先填写 API 地址和模型', 'warning');
         if (State.settings.tablesEnabled && !State.tableTemplate) {
-            if (!confirm('还没导入记忆表格模板，这次不填表格，继续吗？')) return;
+            if (!ask('还没导入记忆表格模板，这次不填表格，继续吗？')) return;
         }
         if (!State.settings.protagonistName) log('没填主角原名：让 AI 从前面的层认出主角，认出来后正文里的主角会换成设置的称呼');
         if (State.settings.stWorldEnabled && !(await loadOutputRulesForRun())) return;
+        if (State.engine.running || State.queued) return;
         if (State.engine.reviewing !== null) State.engine.accept();
         State.stopped = false;
-        renderAll();
         const e = State.engine;
-        await e.run();
+        // 同时最多跑几本由书架管：有名额马上跑，没有就排队（等审阅、暂停、停止的书不占名额）
+        State.queued = true;
+        renderAll();
+        const got = await hub.acquireRun(ctx.id, (ahead) => log(`同时在跑的小说已经到上限，排队中（前面还有 ${ahead} 本）；别的书跑完、停下或等审阅时会自动开始`));
+        State.queued = false;
+        if (!got || State.stopped || State.engine !== e) {
+            if (got) hub.releaseRun(ctx.id);
+            renderAll();
+            hub.bookChanged(ctx.id);
+            return;
+        }
+        try {
+            renderAll();
+            // 排队的时候用户可能点了单层的操作（重新输出 JSON、按要求改）：引擎正忙着，这次不会开跑，要说一声
+            if (e.running || (e.editing && e.editing.size)) {
+                log('排到了，但这本书正在做别的操作，这次没有开始；等它做完再点「继续」');
+                toast('排到了，但这本书正在做别的操作，等它做完再点「继续」', 'warning');
+            }
+            await e.run();
+        } finally {
+            hub.releaseRun(ctx.id);
+            hub.bookChanged(ctx.id);
+        }
         if (State.engine !== e) return;
         renderAll();
         if (e.reviewing === null && e.results.every((r) => r && r.status === 'done')) {
             log('全部层已完成，可以在「导入酒馆」一键导入');
             // 正在别处打字（比如写某层的修改要求）就不抢着换页
-            if (typingIn($('nim-modal'))) toast('全部层已完成，可以去「导入酒馆」一键导入', 'success');
-            else switchTab('export');
+            if (typingIn($('nim-modal')) || !shown()) toast('全部层已完成，可以去「导入酒馆」一键导入', 'success');
+            if (!typingIn($('nim-modal'))) switchTab('export');
         }
     }
 
@@ -1773,9 +1981,9 @@ onmessage = async (e) => {
         try {
             await refreshStWorlds();
         } catch (e) {
-            return confirm(`读取酒馆世界书失败（${e.message}），这次不带输出要求继续吗？`);
+            return ask(`读取酒馆世界书失败（${e.message}），这次不带输出要求继续吗？`);
         }
-        if (!State.outputRules) return confirm('勾选的酒馆世界书里没有可用的条目，这次不带输出要求继续吗？');
+        if (!State.outputRules) return ask('勾选的酒馆世界书里没有可用的条目，这次不带输出要求继续吗？');
         const n = (State.stWorlds || []).filter((b) => !(State.settings.stWorldExclude || []).includes(b.name) && b.rules).length;
         log(`带上酒馆世界书 ${n} 本作为输出要求，约 ${State.outputRules.length} 字`);
         return true;
@@ -1796,6 +2004,7 @@ onmessage = async (e) => {
 
     function stop() {
         State.stopped = true;
+        if (State.queued) hub.cancelRun(ctx.id); // 还在排队：不排了
         if (State.engine) State.engine.stop();
         if (State.abort) State.abort.abort();
         for (const c of State.aborts || []) c.abort();
@@ -1856,8 +2065,24 @@ onmessage = async (e) => {
         renderButtons();
     }
 
+    /** 酒馆同一时间只有一个当前聊天、一份记忆表格：几本书不能同时往里写 */
+    function tavernFree(what) {
+        if (hub.lockTavern(ctx.id)) return true;
+        toast(`另一本小说正在往酒馆里写东西，等它结束再${what}`, 'warning');
+        return false;
+    }
+
     async function importToTavern() {
         if (State.importing) return;
+        if (!tavernFree('导入')) return;
+        try {
+            await importToTavernLocked();
+        } finally {
+            hub.unlockTavern(ctx.id);
+        }
+    }
+
+    async function importToTavernLocked() {
         let out;
         try {
             readMetaInputs();
@@ -1951,6 +2176,7 @@ onmessage = async (e) => {
     }
 
     async function rebuildOnly() {
+        if (!tavernFree('重建表格')) return;
         try {
             const out = buildOutputs();
             log('开始在当前聊天重建表格...');
@@ -1959,11 +2185,13 @@ onmessage = async (e) => {
         } catch (e) {
             log(`重建失败：${e.message}`);
         } finally {
+            hub.unlockTavern(ctx.id);
             setStatus('');
         }
     }
 
     async function writePersona() {
+        if (!tavernFree('写入人设')) return;
         try {
             const out = buildOutputs();
             if (!out.persona.description) return toast('世界书里还没有主角条目', 'warning');
@@ -1972,6 +2200,8 @@ onmessage = async (e) => {
             log('已写入当前用户人设');
         } catch (e) {
             toast(e.message, 'error');
+        } finally {
+            hub.unlockTavern(ctx.id);
         }
     }
 
@@ -2039,6 +2269,8 @@ onmessage = async (e) => {
     }
 
     async function importTask(file) {
+        // 这本已经有小说了：导入的进度放进一本新书里，不盖掉这本
+        if (State.text || State.engine) return hub.addBook(file);
         if (runningBlock('导入任务进度')) return;
         try {
             const snap = JSON.parse(await readFileText(file));
@@ -2046,6 +2278,9 @@ onmessage = async (e) => {
             if (runningBlock('导入任务进度')) return;
             restoreSnapshot(snap);
             State.selected = State.engine && State.engine.reviewing !== null ? State.engine.reviewing : null;
+            fillFields(); // 进度文件里带着这本书自己的设置
+            renderPreset();
+            renderCategories();
             fillMapFields();
             renderExport();
             saveProgress();
@@ -2426,9 +2661,10 @@ onmessage = async (e) => {
     // ============================================
 
     async function onNovelFile(file) {
-        if (runningBlock('换小说')) return;
+        // 这本已经处理过：不再清空它，新选的小说放进一本新书里，两本各管各的
+        // （正在跑或排队的也一样：以前要先停下才能换，现在直接另开一本）
         const had = State.engine ? State.engine.results.filter((r) => r && r.status === 'done').length : 0;
-        if (had && !confirm(`现在这本已经处理了 ${had} 层，换一本会清空这些结果，确定吗？\n\n只是小说更新了的话点「取消」，用下面的「导入完整新版本」，已处理的层会留着。`)) return;
+        if (had || isBusy()) return hub.addBook(file);
         let text;
         let images = [];
         try {
@@ -5309,6 +5545,16 @@ onmessage = async (e) => {
     function renderSetHub() {
         const s = State.settings;
         if (!s || !$('nim-modal')) return;
+        // 书架上还有别的书：可以把它的设置抄过来
+        const copyRow = $('nim-set-copy-row');
+        const copySel = $('nim-set-copy-from');
+        if (copyRow && copySel && document.activeElement !== copySel) {
+            const others = hub.otherBooks(ctx.id);
+            const keep = copySel.value;
+            copySel.innerHTML = '<option value="">选一本小说…</option>' + others.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');
+            if (others.some((b) => b.id === keep)) copySel.value = keep;
+            copyRow.hidden = !others.length;
+        }
         const d = defaultSettings();
         const lines = (v) => (Array.isArray(v) ? v : String(v || '').split('\n')).map((x) => String(x).trim()).filter(Boolean).length;
         const optText = (group, key) => {
@@ -5761,7 +6007,11 @@ onmessage = async (e) => {
     function log(msg) {
         const el = $('nim-log');
         const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
-        console.log(`[NovelImporter] ${msg}`);
+        console.log(`[NovelImporter]${State.fileName ? `《${baseName()}》` : ''} ${msg}`);
+        // 窗口关着、这本书在后台跑时界面上没有日志框：先记着，打开时补上
+        State.logLines.push(line);
+        if (State.logLines.length > 3000) State.logLines.splice(0, State.logLines.length - 2000);
+        State.lastLog = msg;
         if (!el) return;
         const follow = atBottom(el);
         el.textContent = (el.textContent ? el.textContent + '\n' : '') + line;
@@ -5779,6 +6029,7 @@ onmessage = async (e) => {
 
     let streamRaf = 0;
     function renderStream(info) {
+        hub.bookLive(ctx.id);
         if (streamRaf) return;
         streamRaf = requestAnimationFrame(() => {
             streamRaf = 0;
@@ -7012,7 +7263,14 @@ onmessage = async (e) => {
     const wbtUi = { cons: [], consRes: [], cat: '', name: '', keys: [], hist: [], groups: [], draft: null, rolls: [], rollReq: '', pick: [], kw: [], tags: '', defEdit: null };
     const KIND = { new: '新建', replace: '整条替换', append: '接在后面', edit: '手动修改' };
 
+    /** 收起整理世界书的面板。AI 干活的那一会儿用户可能已经切到别的书或关了窗口，这时界面元素不在了，不能因此报错把后面的保存跳过 */
+    function hideWbt() {
+        const el = $('nim-wbt');
+        if (el) el.hidden = true;
+    }
+
     function openWbt(title, html) {
+        if (!$('nim-wbt')) return; // 窗口关了，或者屏幕上是别的书
         $('nim-wbt-title').textContent = title;
         $('nim-wbt-body').innerHTML = html;
         $('nim-wbt').hidden = false;
@@ -7318,7 +7576,7 @@ onmessage = async (e) => {
         const t = ev.target;
         const e = State.engine;
         if (t === $('nim-wbt') || t.closest('[data-wbt="close"]')) {
-            $('nim-wbt').hidden = true;
+            hideWbt();
             return;
         }
         const busy = () => {
@@ -7375,7 +7633,7 @@ onmessage = async (e) => {
             afterWbEdit(`世界书「${wbtUi.name}」已手动修改`);
             const nn = newName && newName !== wbtUi.name ? newName : wbtUi.name;
             if (shownEntry(wbtUi.cat, nn)) openWbHistory(wbtUi.cat, nn);
-            else $('nim-wbt').hidden = true;
+            else hideWbt();
             return;
         }
         const rollgo = t.closest('[data-wbt-rollgo]');
@@ -7400,7 +7658,7 @@ onmessage = async (e) => {
             if (busy()) return;
             e.editEntry(wbtUi.cat, wbtUi.name, { content: wbtUi.rolls[Number(rollpick.dataset.wbtRollpick)] });
             afterWbEdit(`世界书「${wbtUi.name}」已换成重新生成的版本`);
-            $('nim-wbt').hidden = true;
+            hideWbt();
             return;
         }
         if (t.closest('[data-wbt-cfgsave]') || t.closest('[data-wbt-cfgreset]')) {
@@ -7413,7 +7671,7 @@ onmessage = async (e) => {
             }
             e.setEntryConfig(wbtUi.cat, wbtUi.name, cfg);
             afterWbEdit(`世界书「${wbtUi.name}」的单独设置已保存`);
-            $('nim-wbt').hidden = true;
+            hideWbt();
             return;
         }
         if (t.closest('[data-wbt-pickgo]')) {
@@ -7431,7 +7689,7 @@ onmessage = async (e) => {
             t.textContent = '合并中…';
             try {
                 await e.mergeEntries(cat, list, main || list[0]);
-                $('nim-wbt').hidden = true;
+                hideWbt();
                 afterWbEdit(`手动合并了 ${list.length} 条：${list.join(' + ')}`);
             } catch (err) {
                 t.disabled = false;
@@ -7461,7 +7719,7 @@ onmessage = async (e) => {
             if (busy()) return;
             const items = [...$('nim-wbt-body').querySelectorAll('[data-wbt-kwi]')].filter((c) => c.checked).map((c) => wbtUi.kw[Number(c.dataset.wbtKwi)]);
             const n = e.applyKeywordSimplify(items);
-            $('nim-wbt').hidden = true;
+            hideWbt();
             if (n) afterWbEdit(`精简了 ${n} 条的关键词`);
             return;
         }
@@ -7513,7 +7771,7 @@ onmessage = async (e) => {
             if (busy()) return;
             const items = [...$('nim-wbt-body').querySelectorAll('[data-wbt-cri]')].filter((c) => c.checked).map((c) => wbtUi.consRes[Number(c.dataset.wbtCri)]);
             const n = e.applyConsolidated(items.map((x) => ({ category: x.category, name: x.name, content: x.after })));
-            $('nim-wbt').hidden = true;
+            hideWbt();
             if (n) afterWbEdit(`整理了 ${n} 条世界书`);
             return;
         }
@@ -7528,7 +7786,7 @@ onmessage = async (e) => {
         if (t.closest('[data-wbt-cleango]')) {
             if (busy()) return;
             const n = e.cleanEntryTags(wbtUi.tags, true).length;
-            $('nim-wbt').hidden = true;
+            hideWbt();
             if (n) afterWbEdit(`清理了 ${n} 条里的标签`);
             return;
         }
@@ -7592,7 +7850,7 @@ onmessage = async (e) => {
                     toast(`${g.display.join(' + ')} 合并失败：${err.message}`, 'error');
                 }
             }
-            $('nim-wbt').hidden = true;
+            hideWbt();
             if (n) afterWbEdit(`同一角色合并了 ${n} 组`);
             return;
         }
@@ -7693,7 +7951,7 @@ onmessage = async (e) => {
         const head = $('nim-info');
         if (head) head.textContent = State.fileName ? `${State.fileName} · ${fmtNum(State.text.length)} 字${e ? ` · ${e.layers.length} 层` : ''}` : '把小说一层层导入成角色卡、世界书和聊天';
         const drop = $('nim-drop-text');
-        if (drop) drop.textContent = State.fileName ? '换一本小说' : '点这里选择小说，或把文件拖进来';
+        if (drop) drop.textContent = !State.fileName ? '点这里选择小说，或把文件拖进来' : e && e.results.some((r) => r && r.status === 'done') ? '再加一本小说（这本不受影响）' : '换一本小说';
         const upd = $('nim-file-update');
         if (upd) upd.hidden = !(e && e.layers.length && e.results.some((r) => r && r.status === 'done'));
         const chips = $('nim-file-stats');
@@ -7888,12 +8146,13 @@ onmessage = async (e) => {
     }
 
     function renderButtons() {
+        if (!$('nim-start')) return; // 窗口关了，或者屏幕上是别的书
         const e = State.engine;
         const editing = !!(e && e.editing && e.editing.size);
-        const running = !!(e && e.running) || editing;
+        const running = !!(e && e.running) || editing || State.queued;
         const allDone = !!(e && e.layers.length && e.reviewing === null && e.results.every((r) => r && r.status === 'done'));
         $('nim-start').disabled = running || allDone;
-        $('nim-start').textContent = editing && !e.running ? '等改完…' : running ? '处理中…' : allDone ? '已完成' : e && e.results.some((r) => r && r.status === 'done') ? '继续' : '开始';
+        $('nim-start').textContent = State.queued ? '排队中…' : editing && !e.running ? '等改完…' : running ? '处理中…' : allDone ? '已完成' : e && e.results.some((r) => r && r.status === 'done') ? '继续' : '开始';
         if (!running && !State.importing) setStatus('');
         $('nim-pause').disabled = !(e && e.running);
         $('nim-stop').disabled = !running;
@@ -7966,8 +8225,9 @@ onmessage = async (e) => {
     <div class="nim-brand">
       <div class="nim-brand-text"><div class="nim-title"><span id="nim-head-title">小说导入改写</span> <span class="nim-ver">v${C.VERSION}</span></div><div id="nim-info" class="nim-subtitle"></div></div>
     </div>
-    <div class="nim-head-actions"><button class="nim-icon-btn" data-find-open="text" title="搜索原文、目录、功能" aria-label="搜索"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></button><button id="nim-gear" class="nim-icon-btn" data-tab-go="settings" title="设置" aria-label="设置">${ICONS.gear}</button><button id="nim-close" class="nim-icon-btn" title="关闭" aria-label="关闭">✕</button></div>
+    <div class="nim-head-actions"><button class="nim-icon-btn" data-find-open="text" title="搜索原文、目录、功能" aria-label="搜索"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></button><button id="nim-shelf-btn" class="nim-icon-btn nim-shelf-btn" title="书架：所有小说" aria-label="书架"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4v16M9.5 4v16M14 5.5l4.5 14"/><path d="M3 20h18"/></svg><span id="nim-shelf-badge" class="nim-badge" hidden></span></button><button id="nim-gear" class="nim-icon-btn" data-tab-go="settings" title="设置" aria-label="设置">${ICONS.gear}</button><button id="nim-close" class="nim-icon-btn" title="关闭" aria-label="关闭">✕</button></div>
   </header>
+  <div id="nim-bg-strip" class="nim-bg-strip" hidden></div>
   <nav class="nim-tabs">${tabs
       .map(([k, n, ic, t]) => `<button class="nim-tab ${k === State.tab ? 'active' : ''}" data-tab="${k}"><span class="nim-tab-no">${n}</span><span class="nim-tab-ico">${ic}</span><span class="nim-tab-lbl">${t}</span>${k === 'run' ? '<span id="nim-run-badge" class="nim-badge" hidden>审阅</span>' : ''}</button>`)
       .join('')}</nav>
@@ -8009,6 +8269,10 @@ onmessage = async (e) => {
       <div class="nim-set-search"><div class="nim-search-in"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input id="nim-set-q" type="search" placeholder="搜设置，搜到直接改" aria-label="搜设置" enterkeyhint="search"></div></div>
       <div id="nim-set-results" class="nim-set-results" hidden></div>
       <div class="nim-set-tasks">
+        <div class="nim-set-scope">
+          <div class="nim-muted">带<span class="nim-shared-tag">共用</span>标记的设置（接口、模型这些）改了所有小说都生效；其余设置只管现在这本，别的书不受影响。新加的小说先照最近保存的设置来。</div>
+          <div class="nim-row" id="nim-set-copy-row" hidden><select id="nim-set-copy-from" class="nim-input" aria-label="从哪本小说抄设置"></select><button type="button" id="nim-set-copy" class="nim-btn sm">把这本的设置抄过来</button></div>
+        </div>
         <div class="nim-set-gtitle">我想……</div>
         <div class="nim-task-grid">${[
             ['让 AI 少加点字或多加点', '改写与剧情改写', 'nim-f-expansionRatio'],
@@ -8181,6 +8445,38 @@ onmessage = async (e) => {
     }
 
     const STYLE = `
+.nim-shared-tag{display:inline-block;margin:0 4px;padding:0 6px;border-radius:6px;font-size:11px;line-height:18px;font-weight:500;color:var(--accent);border:1px solid currentColor;opacity:.85;vertical-align:middle;white-space:nowrap;}
+.nim-set-scope{display:flex;flex-direction:column;gap:8px;margin-bottom:14px;}
+.nim-set-scope .nim-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
+.nim-set-scope select{flex:1;min-width:160px;}
+.nim-shelf-btn{position:relative;}
+.nim-shelf-btn .nim-badge{position:absolute;top:2px;right:0;}
+.nim-bg-strip{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 14px;border-bottom:1px solid var(--line2);font-size:12px;}
+.nim-bg-strip[hidden]{display:none;}
+.nim-bg-chip{min-height:32px;padding:0 10px;border-radius:10px;border:1px solid var(--line2);background:transparent;color:inherit;font-size:12px;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-bg-chip.review{border-color:var(--warn);color:var(--warn);}
+.nim-bg-chip.run{border-color:var(--accent);color:var(--accent);}
+.nim-shelf-body{flex:1;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px;}
+.nim-shelf-actions{display:flex;gap:8px;flex-wrap:wrap;}
+.nim-shelf-actions>*{flex:1;min-width:120px;justify-content:center;text-align:center;}
+.nim-book{background:var(--surface);border:1px solid var(--line2);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;cursor:pointer;}
+.nim-book.review{border-color:var(--warn);}
+.nim-book-head{display:flex;justify-content:space-between;align-items:center;gap:8px;}
+.nim-book-name{font-size:15px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-book-tag{padding:1px 8px;border-radius:8px;font-size:12px;white-space:nowrap;border:1px solid currentColor;opacity:.9;}
+.nim-book-tag.run{color:var(--accent);}
+.nim-book-tag.review{color:var(--warn);}
+.nim-book-tag.fail{color:var(--bad);}
+.nim-book-sub{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-book-bar{height:4px;border-radius:2px;background:rgba(127,127,127,.25);overflow:hidden;}
+.nim-book-bar>i{display:block;height:100%;background:var(--accent);}
+.nim-book.review .nim-book-bar>i{background:var(--warn);}
+.nim-book-btns{display:flex;gap:8px;flex-wrap:wrap;}
+.nim-shelf-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--line2);}
+.nim-shelf-foot .nim-stepper{display:flex;align-items:center;gap:4px;}
+.nim-shelf-foot .nim-stepper b{min-width:26px;text-align:center;font-size:15px;}
+.nim-shelf-empty{padding:28px 8px;text-align:center;opacity:.75;}
+
 /* 手机版酒馆会改写弹窗的尺寸，inset:0 在手机上高度会变成 0，所以写死宽高并加 !important */
 .nim-overlay{position:fixed !important;top:0 !important;left:0 !important;right:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important;height:100dvh !important;max-height:none !important;display:flex !important;align-items:center;justify-content:center;background:rgba(8,8,14,.62);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);z-index:99999 !important;box-sizing:border-box;padding:24px;}
 .nim-modal{--bg:#15161c;--surface:#1c1d25;--surface2:#242530;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.14);--text:#ececf2;--muted:#9496a8;--accent:#8b7cf6;--accent2:#6aa8ff;--ok:#3ccf91;--warn:#f2b441;--bad:#f06464;
@@ -8992,7 +9288,22 @@ button.nim-step:hover{background:var(--surface2);}
                 ev.target.value = '';
                 if (file) fn(file);
             });
-        on('nim-close', 'click', close);
+        on('nim-close', 'click', () => hub.close());
+        on('nim-shelf-btn', 'click', () => hub.showShelf());
+        on('nim-bg-strip', 'click', (ev) => {
+            const b = ev.target.closest('[data-book]');
+            if (b) hub.openBook(b.dataset.book);
+        });
+        on('nim-set-copy', 'click', async () => {
+            const sel = $('nim-set-copy-from');
+            const id = sel && sel.value;
+            if (!id) return toast('先选要从哪本小说抄设置', 'info');
+            if (!confirm('把那本小说的设置抄到这本？这本现在的改写要求、主角称呼、分类这些会被换掉（接口和模型本来就是共用的，不受影响）；已经处理好的层不变。')) return;
+            const from = await hub.bookSettings(id);
+            if (!from) return toast('读不到那本小说的设置', 'error');
+            applyBookSettings(from);
+            toast('设置已抄过来', 'success');
+        });
         on('nim-head-back', 'click', settingsBack);
         document.querySelector('#nim-modal [data-panel="file"]').addEventListener('click', onHomeClick);
         bindPreset();
@@ -9351,15 +9662,18 @@ button.nim-step:hover{background:var(--surface2);}
         );
     }
 
+    function ensureStyle() {
+        if (realDocument.getElementById('nim-style')) return;
+        const st = realDocument.createElement('style');
+        st.id = 'nim-style';
+        st.textContent = STYLE;
+        realDocument.head.appendChild(st);
+    }
+
     async function open() {
         if ($('nim-modal')) return;
-        if (!State.settings) loadSettings();
-        if (!document.getElementById('nim-style')) {
-            const st = document.createElement('style');
-            st.id = 'nim-style';
-            st.textContent = STYLE;
-            document.head.appendChild(st);
-        }
+        if (!State.loaded) await load();
+        ensureStyle();
         const wrap = document.createElement('div');
         wrap.innerHTML = buildHtml();
         document.body.appendChild(wrap.firstElementChild);
@@ -9374,12 +9688,18 @@ button.nim-step:hover{background:var(--surface2);}
         renderPreset();
         renderCategories();
         switchTab(State.tab);
-        if (!State.text) {
-            const snap = await dbGet();
-            if (snap && snap.text) {
-                restoreSnapshot(snap);
-                log(`已恢复上次的任务：${State.fileName}`);
-            }
+        // 窗口关着、在后台跑的这段时间记下的日志和实时输出补到界面上
+        const logEl = $('nim-log');
+        if (logEl && State.logLines.length) {
+            logEl.textContent = State.logLines.join('\n');
+            logEl.scrollTop = logEl.scrollHeight;
+            const last = $('nim-last-log');
+            if (last && State.lastLog) last.textContent = State.lastLog;
+        }
+        const streamEl = $('nim-stream');
+        if (streamEl && State.stream) {
+            streamEl.textContent = State.stream.length > 60000 ? '…' + State.stream.slice(-60000) : State.stream;
+            streamEl.scrollTop = streamEl.scrollHeight;
         }
         // 上次停在等审阅的层：直接选中它，不用自己去列表里找
         if (State.engine && State.engine.reviewing !== null && (State.selected === null || State.selected === undefined)) State.selected = State.engine.reviewing;
@@ -9393,5 +9713,579 @@ button.nim-step:hover{background:var(--surface2);}
         if (el) el.remove();
     }
 
-    window.NovelImporter = { open, close, switchTab, _state: State, _renderAll: () => renderAll(), _bbiPromptHash: bbiPromptHash, _parseEpub: parseEpubWithImages };
+    /** 这本书现在有没有事在忙（在跑、在排队、在改某一层、在导入酒馆、在扫描剧情地图） */
+    function isBusy() {
+        const e = State.engine;
+        return !!(State.queued || (e && (e.running || (e.editing && e.editing.size))) || State.importing || mapUi.scan || mapUi.busy);
+    }
+
+    /** 给书架和后台提示条用的这本书现在的状态 */
+    function status() {
+        const m = bookMeta();
+        const e = State.engine;
+        const lives = State.lives ? [...State.lives.values()] : [];
+        const live = lives.length ? lives[lives.length - 1] : null;
+        return {
+            ...m,
+            fileName: State.fileName,
+            hasBook: !!State.text,
+            saved: !!State.saved,
+            running: !!(e && e.running),
+            editing: !!(e && e.editing && e.editing.size),
+            queued: !!State.queued,
+            importing: !!State.importing,
+            scanning: !!(mapUi.scan || mapUi.busy),
+            busy: isBusy(),
+            allDone: !!(e && e.layers.length && e.reviewing === null && e.results.every((r) => r && r.status === 'done')),
+            started: m.done > 0,
+            // 正在生成的那一层和已经收到的字数（书架卡片上显示）
+            liveLayer: live && live.info ? live.info.layer : null,
+            liveChars: live ? live.body || live.text.length : 0,
+            lastLog: State.lastLog || '',
+        };
+    }
+
+    return {
+        id: ctx.id,
+        open,
+        close,
+        load,
+        switchTab,
+        start,
+        stop,
+        pauseAfterLayer() {
+            if (State.engine) State.engine.pauseAfterCurrentLayer();
+            log('这一层写完后会暂停');
+        },
+        status,
+        isBusy,
+        flushSave,
+        saveNow: () => dbPut(snapshot()),
+        ensureStyle,
+        applyGlobals,
+        applyBookSettings,
+        log,
+        onNovelFile,
+        importTask,
+        settings: () => State.settings,
+        _state: State,
+        _renderAll: () => renderAll(),
+        _bbiPromptHash: bbiPromptHash,
+        _parseEpub: parseEpubWithImages,
+    };
+    } // createInstance 结束
+
+    // ============================================
+    // 书架：管着所有的书
+    // ============================================
+    // 每本书一个 createInstance 实例。书架只做这几件事：记着有哪些书、现在屏幕上显示的是哪一本、
+    // 「同时最多跑几本」的名额和排队、往酒馆里写东西时一次只让一本写、把共用设置同步给每本书。
+    // 书的内容（正文、世界书、表格、剧情地图）书架一概不碰，都在各自的实例里。
+
+    const MAX_RUN_KEY = 'nim-max-running-books';
+    const MIGRATED_KEY = 'legacyMigrated';
+
+    const Hub = {
+        instances: new Map(), // 书的编号 -> 实例（这次打开页面后进过或跑过的书）
+        ctxs: new Map(), // 书的编号 -> 建实例时给的 ctx（删书时在上面标 dead）
+        metas: new Map(), // 书的编号 -> 书架卡片信息（存在数据库里的那份）
+        shownId: null, // 现在显示在屏幕上的那本书
+        view: null, // 'book' / 'shelf'；null 是窗口关着
+        lastView: null,
+        lastBookId: null,
+        ready: null,
+        switching: false,
+        running: new Set(), // 占着名额在跑的书
+        queue: [], // 排队等名额的：[{ id, resolve }]
+        tavern: { id: null, n: 0 },
+        refreshTimer: null,
+        liveAt: 0,
+    };
+
+    const hEsc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    const hToast = (msg, type = 'info') => (window.toastr && window.toastr[type] ? window.toastr[type](msg) : console.log(`[NovelImporter] ${msg}`));
+    const newBookId = () => `b${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+    async function hubTx(mode, fn) {
+        const db = await sharedOpenDB();
+        return new Promise((res, rej) => {
+            const tx = db.transaction([STORE], mode);
+            const out = fn(tx.objectStore(STORE));
+            tx.oncomplete = () => res(out && 'result' in out ? out.result : undefined);
+            tx.onerror = () => rej(tx.error);
+            tx.onabort = () => rej(tx.error);
+        });
+    }
+    const hubGet = async (key) => {
+        const row = await hubTx('readonly', (os) => os.get(key));
+        return row ? row.value : null;
+    };
+
+    function maxRun() {
+        let n = 2;
+        try {
+            n = parseInt(localStorage.getItem(MAX_RUN_KEY), 10) || 2;
+        } catch (e) {
+            /* 用默认值 */
+        }
+        return Math.max(1, Math.min(10, n));
+    }
+
+    function setMaxRun(n) {
+        try {
+            localStorage.setItem(MAX_RUN_KEY, String(Math.max(1, Math.min(10, n))));
+        } catch (e) {
+            /* 存不了就算了 */
+        }
+        pumpQueue();
+        refreshSoon();
+    }
+
+    /** 有空名额就让排在最前面的书开跑 */
+    function pumpQueue() {
+        while (Hub.queue.length && Hub.running.size < maxRun()) {
+            const q = Hub.queue.shift();
+            Hub.running.add(q.id);
+            q.resolve(true);
+        }
+    }
+
+    // ---- 同一本书不能在两个酒馆页面里同时打开（各存各的会互相覆盖）----
+    const chan = typeof BroadcastChannel === 'function' ? new BroadcastChannel('novel-importer-books') : null;
+    const asks = new Map();
+    if (chan) {
+        chan.onmessage = (ev) => {
+            const m = ev.data || {};
+            if (m.t === 'ask' && Hub.instances.has(m.id)) chan.postMessage({ t: 'have', n: m.n });
+            else if (m.t === 'have' && asks.has(m.n)) asks.get(m.n)(true);
+        };
+    }
+    function openElsewhere(id) {
+        if (!chan) return Promise.resolve(false);
+        return new Promise((res) => {
+            const n = newBookId();
+            const done = (v) => {
+                asks.delete(n);
+                res(v);
+            };
+            asks.set(n, done);
+            chan.postMessage({ t: 'ask', id, n });
+            setTimeout(() => done(false), 250);
+        });
+    }
+
+    /** 实例通过这个对象和书架打交道 */
+    const hubApi = {
+        isShown: (id) => Hub.shownId === id,
+        /** 共用设置改了：同步给其他打开着的书 */
+        globalsChanged(fromId, settings) {
+            for (const [id, inst] of Hub.instances) if (id !== fromId) inst.applyGlobals(settings);
+        },
+        bookChanged: () => refreshSoon(),
+        /** 实时输出在动：书架卡片上的字数隔一会儿刷新一次 */
+        bookLive() {
+            if (Hub.view !== 'shelf' || Date.now() - Hub.liveAt < 700) return;
+            Hub.liveAt = Date.now();
+            refreshSoon();
+        },
+        /** 要一个「同时跑」的名额。有就马上给；没有就排队，轮到了给 true，中途取消给 false */
+        acquireRun(id, onWait) {
+            if (Hub.running.has(id)) return Promise.resolve(true);
+            if (Hub.running.size < maxRun()) {
+                Hub.running.add(id);
+                return Promise.resolve(true);
+            }
+            return new Promise((resolve) => {
+                const ahead = Hub.queue.length;
+                Hub.queue.push({ id, resolve });
+                if (onWait) onWait(ahead);
+                refreshSoon();
+            });
+        },
+        releaseRun(id) {
+            Hub.running.delete(id);
+            pumpQueue();
+            refreshSoon();
+        },
+        cancelRun(id) {
+            const k = Hub.queue.findIndex((q) => q.id === id);
+            if (k < 0) return;
+            const [q] = Hub.queue.splice(k, 1);
+            q.resolve(false);
+            refreshSoon();
+        },
+        /** 往酒馆里写东西的锁：同一本书可以重复拿，别的书拿不到 */
+        lockTavern(id) {
+            if (Hub.tavern.id && Hub.tavern.id !== id) return false;
+            Hub.tavern.id = id;
+            Hub.tavern.n += 1;
+            return true;
+        },
+        unlockTavern(id) {
+            if (Hub.tavern.id !== id) return;
+            Hub.tavern.n -= 1;
+            if (Hub.tavern.n <= 0) Hub.tavern = { id: null, n: 0 };
+        },
+        addBook: (file) => addBook(file),
+        openBook: (id) => openBook(id),
+        showShelf: () => showShelf(),
+        close: () => closeAll(),
+        otherBooks: (id) => bookList().filter((b) => b.id !== id).map((b) => ({ id: b.id, name: b.name })),
+        /** 另一本书的设置（抄设置用）：打开着就取现在的，否则读它存着的 */
+        async bookSettings(id) {
+            const inst = Hub.instances.get(id);
+            if (inst) return clone(inst.settings());
+            const snap = await hubGet(BOOK_PREFIX + id).catch(() => null);
+            return snap && snap.settings ? snap.settings : null;
+        },
+    };
+
+    Shared.settings = () => {
+        for (const inst of Hub.instances.values()) if (inst.settings()) return inst.settings();
+        return readStoredSettings();
+    };
+    Shared.log = (msg) => {
+        console.log(`[NovelImporter] ${msg}`);
+        for (const [id, inst] of Hub.instances) if (inst.isBusy() || Hub.shownId === id) inst.log(msg);
+    };
+
+    function makeInstance(id, extra = {}) {
+        const ctx = { id, hub: hubApi, dead: false, ...extra };
+        const inst = createInstance(ctx);
+        Hub.instances.set(id, inst);
+        Hub.ctxs.set(id, ctx);
+        return inst;
+    }
+
+    /** 还没选小说的空书：添加小说时用它；一直没用上就一直是这一本 */
+    function draftInstance() {
+        for (const inst of Hub.instances.values()) {
+            const st = inst.status();
+            if (!st.hasBook && !st.total && !st.busy && !Hub.metas.has(inst.id)) return inst;
+        }
+        return makeInstance(newBookId());
+    }
+
+    async function loadMetas() {
+        const rows = await hubTx('readonly', (os) => os.getAll(IDBKeyRange.bound(META_PREFIX, META_PREFIX + '￿'))).catch(() => []);
+        Hub.metas = new Map((rows || []).filter((r) => r && r.value && r.value.id).map((r) => [r.value.id, r.value]));
+    }
+
+    /** 老版本只能存一本书（存在 current）：第一次用新版本时把它搬成书架上的第一本。老的那份留着不删 */
+    async function migrateLegacy() {
+        try {
+            if (await hubGet(MIGRATED_KEY)) return;
+            const old = await hubGet(LEGACY_KEY);
+            if (old && (old.text || old.engine)) {
+                const inst = makeInstance(newBookId(), { legacy: true });
+                await inst.load();
+                await inst.saveNow();
+            }
+            await hubTx('readwrite', (os) => os.put({ key: MIGRATED_KEY, value: true, time: Date.now() }));
+        } catch (e) {
+            console.warn('[NovelImporter] 搬老版本的进度失败', e);
+        }
+    }
+
+    function init() {
+        if (!Hub.ready) {
+            Hub.ready = (async () => {
+                await migrateLegacy();
+                await loadMetas();
+            })();
+        }
+        return Hub.ready;
+    }
+
+    /** 书架上所有的书现在的状态：打开着的取实例里的，没打开的取数据库里存的卡片信息。按加进来的先后排 */
+    function bookList() {
+        const out = new Map();
+        for (const [id, m] of Hub.metas) out.set(id, { ...m, loaded: false, hasBook: true, saved: true });
+        for (const [id, inst] of Hub.instances) {
+            const st = inst.status();
+            if (st.hasBook || st.total) out.set(id, { ...st, loaded: true });
+        }
+        return [...out.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    }
+
+    /** 离开现在显示的东西（一本书或书架）。书在后台照常跑，只是界面收起来 */
+    async function leaveCurrent() {
+        const inst = Hub.shownId ? Hub.instances.get(Hub.shownId) : null;
+        if (inst) inst.close(); // 要在 shownId 清掉之前：之后它就查不到界面元素了
+        Hub.shownId = null;
+        const shelf = document.getElementById('nim-shelf');
+        if (shelf) shelf.remove();
+        Hub.view = null;
+        // 界面先收起来，再把这本书还没写进去的进度写掉
+        if (inst) await inst.flushSave();
+    }
+
+    async function ensureInstance(id) {
+        let inst = Hub.instances.get(id);
+        if (inst) return inst;
+        if (await openElsewhere(id)) {
+            hToast('这本小说在另一个酒馆页面里打开着。两边各存各的会互相覆盖进度，请回那个页面操作，或者把那个页面关掉再来', 'warning');
+            return null;
+        }
+        inst = makeInstance(id);
+        await inst.load();
+        return inst;
+    }
+
+    async function openBook(id) {
+        if (Hub.switching) return;
+        Hub.switching = true;
+        try {
+            const inst = await ensureInstance(id);
+            if (!inst) return;
+            await leaveCurrent();
+            Hub.shownId = id;
+            Hub.view = 'book';
+            Hub.lastView = 'book';
+            Hub.lastBookId = id;
+            await inst.open();
+            renderStrip();
+        } finally {
+            Hub.switching = false;
+        }
+    }
+
+    async function showShelf() {
+        if (Hub.switching) return;
+        Hub.switching = true;
+        try {
+            await leaveCurrent();
+            await loadMetas();
+            draftInstance().ensureStyle();
+            const wrap = document.createElement('div');
+            wrap.innerHTML = `
+<div id="nim-shelf" class="nim-overlay"><div class="nim-modal" role="dialog" aria-label="书架">
+  <header class="nim-header">
+    <div class="nim-brand"><div class="nim-brand-text"><div class="nim-title"><span>书架</span> <span class="nim-ver">v${C.VERSION}</span></div><div id="nim-shelf-sum" class="nim-subtitle"></div></div></div>
+    <div class="nim-head-actions"><button id="nim-shelf-close" class="nim-icon-btn" title="关闭" aria-label="关闭">✕</button></div>
+  </header>
+  <div class="nim-shelf-body">
+    <div class="nim-shelf-actions">
+      <label class="nim-btn primary">+ 添加小说<input type="file" id="nim-shelf-file" accept=".txt,.epub,.json" hidden></label>
+      <button type="button" id="nim-shelf-pauseall" class="nim-btn">全部暂停</button>
+    </div>
+    <div class="nim-muted">每本小说各有各的正文、世界书、表格、剧情地图和进度，互不影响，可以同时处理。添加时选 TXT、EPUB，或者以前导出的任务进度（.json）。</div>
+    <div id="nim-shelf-list"></div>
+  </div>
+  <div class="nim-shelf-foot">
+    <div><div><b>同时最多跑几本</b></div><div class="nim-muted">超出的自动排队；等审阅、暂停的不占名额</div></div>
+    <div class="nim-stepper"><button type="button" class="nim-btn sm" data-max="-1" aria-label="减少">−</button><b id="nim-shelf-max"></b><button type="button" class="nim-btn sm" data-max="1" aria-label="增加">+</button></div>
+  </div>
+</div></div>`;
+            const el = wrap.firstElementChild;
+            document.body.appendChild(el);
+            Hub.view = 'shelf';
+            Hub.lastView = 'shelf';
+            el.querySelector('#nim-shelf-close').addEventListener('click', closeAll);
+            el.querySelector('#nim-shelf-file').addEventListener('change', (ev) => {
+                const file = ev.target.files && ev.target.files[0];
+                ev.target.value = '';
+                if (file) addBook(file);
+            });
+            el.querySelector('#nim-shelf-pauseall').addEventListener('click', pauseAll);
+            el.querySelector('.nim-shelf-foot').addEventListener('click', (ev) => {
+                const b = ev.target.closest('[data-max]');
+                if (b) setMaxRun(maxRun() + Number(b.dataset.max));
+            });
+            el.querySelector('#nim-shelf-list').addEventListener('click', onShelfClick);
+            renderShelf();
+        } finally {
+            Hub.switching = false;
+        }
+    }
+
+    function bookTag(b) {
+        if (b.importing) return ['run', '导入酒馆中'];
+        if (b.running) return ['run', '处理中'];
+        if (b.queued) return ['', '排队中'];
+        if (b.editing) return ['run', '单层修改中'];
+        if (b.scanning) return ['run', '剧情地图工作中'];
+        if (b.reviewing !== null && b.reviewing !== undefined) return ['review', '等你审阅'];
+        if (b.allDone || (b.total && b.done >= b.total)) return ['', '已完成'];
+        if (b.failed) return ['fail', '有层失败'];
+        if (!b.total) return ['', '还没分层'];
+        return ['', b.done ? '已暂停' : '还没开始'];
+    }
+
+    function renderShelf() {
+        const box = document.getElementById('nim-shelf-list');
+        if (!box) return;
+        const books = bookList();
+        const running = books.filter((b) => b.running).length;
+        const review = books.filter((b) => !b.busy && b.reviewing !== null && b.reviewing !== undefined).length;
+        const queued = books.filter((b) => b.queued).length;
+        const sum = document.getElementById('nim-shelf-sum');
+        if (sum) sum.textContent = books.length ? `${books.length} 本小说${running ? ` · ${running} 本正在跑` : ''}${queued ? ` · ${queued} 本排队` : ''}${review ? ` · ${review} 本等你审阅` : ''}` : '还没有小说';
+        const max = document.getElementById('nim-shelf-max');
+        if (max) max.textContent = String(maxRun());
+        const pauseAllBtn = document.getElementById('nim-shelf-pauseall');
+        if (pauseAllBtn) pauseAllBtn.disabled = !running && !queued;
+        if (!books.length) {
+            box.innerHTML = '<div class="nim-shelf-empty">书架是空的。点上面的「添加小说」选一本 TXT 或 EPUB。</div>';
+            return;
+        }
+        box.innerHTML = books
+            .map((b) => {
+                const [cls, tag] = bookTag(b);
+                const pct = b.total ? Math.round((b.done / b.total) * 100) : 0;
+                const isReview = cls === 'review';
+                let sub = b.total ? `第 ${b.done} / ${b.total} 层 · ${pct}%` : `${b.chars || 0} 字`;
+                if (isReview) sub += ` · 停在第 ${b.reviewing + 1} 层`;
+                else if (b.running && b.liveLayer !== null && b.liveLayer !== undefined) sub += ` · 正在写第 ${b.liveLayer + 1} 层${b.liveChars ? ` · 已出 ${b.liveChars} 字` : ''}`;
+                const btns = [];
+                if (isReview) btns.push(`<button type="button" class="nim-btn sm primary" data-act="open">去审阅</button>`);
+                else btns.push(`<button type="button" class="nim-btn sm" data-act="open">打开</button>`);
+                if (b.running) btns.push(`<button type="button" class="nim-btn sm" data-act="pause">这层后暂停</button><button type="button" class="nim-btn sm danger-ghost" data-act="stop">停止</button>`);
+                else if (b.queued) btns.push(`<button type="button" class="nim-btn sm" data-act="stop">取消排队</button>`);
+                else if (!b.busy && b.total && (isReview || !(b.allDone || b.done >= b.total))) btns.push(`<button type="button" class="nim-btn sm" data-act="start">${isReview ? '通过并继续' : b.done ? '继续' : '开始'}</button>`);
+                if (!b.busy) btns.push(`<button type="button" class="nim-btn sm ghost" data-act="delete">删除</button>`);
+                return `<div class="nim-book ${cls}" data-book="${hEsc(b.id)}" style="margin-bottom:10px">
+  <div class="nim-book-head"><div class="nim-book-name">${hEsc(b.name || '小说')}</div><span class="nim-book-tag ${cls}">${tag}</span></div>
+  <div class="nim-book-sub">${hEsc(sub)}</div>
+  <div class="nim-book-bar"><i style="width:${pct}%"></i></div>
+  <div class="nim-book-btns">${btns.join('')}</div>
+</div>`;
+            })
+            .join('');
+    }
+
+    async function onShelfClick(ev) {
+        const card = ev.target.closest('[data-book]');
+        if (!card) return;
+        const id = card.dataset.book;
+        const btn = ev.target.closest('[data-act]');
+        const act = btn ? btn.dataset.act : 'open';
+        if (act === 'open') return openBook(id);
+        if (act === 'delete') return deleteBook(id);
+        const inst = await ensureInstance(id);
+        if (!inst) return;
+        if (act === 'start') inst.start();
+        else if (act === 'pause') inst.pauseAfterLayer();
+        else if (act === 'stop') inst.stop();
+        refreshSoon();
+    }
+
+    /** 全部暂停：排队的不排了；正在跑的把手上这一层写完再停（已经花的钱不浪费），停下后在各自的处理页等审阅 */
+    function pauseAll() {
+        let n = 0;
+        for (const inst of Hub.instances.values()) {
+            const st = inst.status();
+            if (st.queued) inst.stop();
+            else if (st.running) inst.pauseAfterLayer();
+            else continue;
+            n += 1;
+        }
+        if (n) hToast('排队的已取消；正在跑的写完手上这一层就停下。想马上停，点那本书的「停止」', 'info');
+        refreshSoon();
+    }
+
+    async function deleteBook(id) {
+        const inst = Hub.instances.get(id);
+        const b = bookList().find((x) => x.id === id);
+        if (inst && inst.isBusy()) return hToast('这本小说还有事在忙，先停下再删', 'warning');
+        if (!confirm(`从书架删掉《${(b && b.name) || '小说'}》？\n\n它的处理进度、世界书、表格、剧情地图都会删掉，不能恢复。需要留底的话先进去「导出任务进度」。已经导入酒馆的角色卡和聊天不受影响。`)) return;
+        const ctx = Hub.ctxs.get(id);
+        if (ctx) ctx.dead = true; // 之后它再想存进度也不会写回来
+        Hub.instances.delete(id);
+        Hub.ctxs.delete(id);
+        Hub.metas.delete(id);
+        if (Hub.lastBookId === id) Hub.lastBookId = null;
+        try {
+            await hubTx('readwrite', (os) => {
+                os.delete(BOOK_PREFIX + id);
+                os.delete(META_PREFIX + id);
+            });
+        } catch (e) {
+            hToast(`删除失败：${e.message}`, 'error');
+        }
+        renderShelf();
+    }
+
+    /** 加一本小说：放进一本空书里。别的书（包括正在看的那本）原样不动 */
+    async function addBook(file) {
+        const inst = draftInstance();
+        await openBook(inst.id);
+        if (Hub.shownId !== inst.id) return;
+        if (/\.json$/i.test(file.name)) await inst.importTask(file);
+        else await inst.onNovelFile(file);
+        renderStrip();
+    }
+
+    /** 正在看某本书时，顶上那一条：别的书有在跑的、排队的、等审阅的，点一下切过去 */
+    function renderStrip() {
+        const strip = document.getElementById('nim-bg-strip');
+        const badge = document.getElementById('nim-shelf-badge');
+        if (!strip || Hub.view !== 'book') return;
+        const others = bookList().filter((b) => b.id !== Hub.shownId);
+        const chips = [];
+        let review = 0;
+        for (const b of others) {
+            const isReview = !b.busy && b.reviewing !== null && b.reviewing !== undefined;
+            if (isReview) review += 1;
+            if (!isReview && !b.busy) continue;
+            const [cls, tag] = bookTag(b);
+            const text = b.running && b.total ? `${b.done}/${b.total} 层` : tag;
+            chips.push(`<button type="button" class="nim-bg-chip ${cls}" data-book="${hEsc(b.id)}" title="切到这本">${hEsc(b.name || '小说')} · ${hEsc(text)}</button>`);
+        }
+        strip.hidden = !chips.length;
+        const html = chips.length ? `<span class="nim-muted">后台：</span>${chips.join('')}` : '';
+        if (strip.innerHTML !== html) strip.innerHTML = html;
+        if (badge) {
+            badge.hidden = !review;
+            badge.textContent = review ? String(review) : '';
+        }
+    }
+
+    function refreshSoon() {
+        if (Hub.refreshTimer) return;
+        Hub.refreshTimer = setTimeout(() => {
+            Hub.refreshTimer = null;
+            if (Hub.view === 'shelf') renderShelf();
+            else if (Hub.view === 'book') renderStrip();
+        }, 120);
+    }
+
+    async function openAll() {
+        if (Hub.view || Hub.switching) return;
+        await init();
+        if (Hub.lastView === 'book' && Hub.lastBookId && Hub.instances.has(Hub.lastBookId)) return openBook(Hub.lastBookId);
+        if (Hub.lastView === 'shelf') return showShelf();
+        // 这次打开页面后第一次进来：没有书就直接是一本空书，只有一本就直接进去，两本以上先到书架
+        const ids = bookList().map((b) => b.id);
+        if (!ids.length) return openBook(draftInstance().id);
+        if (ids.length === 1) return openBook(ids[0]);
+        return showShelf();
+    }
+
+    /** 关窗口：在跑的书照常在后台跑，下次打开回到刚才的地方 */
+    function closeAll() {
+        const view = Hub.view;
+        leaveCurrent();
+        Hub.lastView = view || Hub.lastView;
+    }
+
+    // 页面切到后台（手机上随时可能被系统收走）：把每本书还没写进去的进度马上写掉
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) return;
+        for (const inst of Hub.instances.values()) inst.flushSave();
+    });
+
+    const shownInst = () => Hub.instances.get(Hub.shownId) || Hub.instances.get(Hub.lastBookId) || null;
+    window.NovelImporter = {
+        open: openAll,
+        close: closeAll,
+        switchTab: (name) => shownInst() && shownInst().switchTab(name),
+        get _state() {
+            return shownInst() ? shownInst()._state : null;
+        },
+        _renderAll: () => shownInst() && shownInst()._renderAll(),
+        _bbiPromptHash: (text) => draftInstance()._bbiPromptHash(text),
+        _parseEpub: (buf) => draftInstance()._parseEpub(buf),
+        _hub: { state: Hub, api: hubApi, bookList, openBook, showShelf, addBook, deleteBook, setMaxRun, maxRun, init },
+    };
 })();
