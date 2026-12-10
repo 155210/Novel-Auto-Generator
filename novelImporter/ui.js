@@ -3760,6 +3760,166 @@ onmessage = async (e) => {
     }
 
     // ============================================
+    // 主角称呼清单：哪些称呼会换成 {{user}}，逐个删、加、恢复
+    // ============================================
+
+    const aliasUi = { mine: [], off: [], opened: [] };
+
+    /** AI 在已处理的层里报过的称呼：称呼 → 最早出现的层（从 0 数） */
+    function aiReportedAliases() {
+        const map = new Map();
+        const e = State.engine;
+        if (!e) return map;
+        e.results.forEach((r, i) => {
+            const list = (r && r.parsed && r.parsed.aliases) || [];
+            for (const a of list) {
+                const t = String(a || '').trim();
+                if (t && !map.has(t)) map.set(t, i);
+            }
+        });
+        return map;
+    }
+
+    /** 按给定的「你填的」和「不换的」算出清单：会换的、不换的、因为是通用称谓没收的 */
+    function aliasView(mine, off) {
+        const s = { ...State.settings, protagonistAliases: mine, aliasBlacklist: off };
+        const e = State.engine;
+        let name = s.protagonistName || '';
+        if (!name && e) {
+            try {
+                name = C.protagonistOf(s, e.finalState()) || '';
+            } catch (err) {
+                /* 认不出来就当没有 */
+            }
+        }
+        const target = C.aliasTargetOf(s);
+        const ai = aiReportedAliases();
+        const active = C.mergeAliases(mine, [...ai.keys()], { blacklist: off, protagonistName: name, keep: mine, target }).filter((a) => a !== target);
+        const st = { aliases: active, protagonist: name };
+        const mode = s.aliasReplaceBy || 'mixed';
+        const rows = active.map((a) => ({
+            alias: a,
+            isName: a === name,
+            from: a === name ? '主角原名' : mine.includes(a) ? '你填的' : ai.has(a) ? `AI 在第 ${ai.get(a) + 1} 层认出` : 'AI 认出',
+            by: mode === 'ai' ? 'AI 看语境换' : mode === 'text' ? '程序直接换' : C.isAmbiguousAlias(a, s, st) ? 'AI 看语境换' : '程序直接换',
+        }));
+        const offSet = new Set(off);
+        const generic = [...ai.keys()].filter((a) => !offSet.has(a) && !active.includes(a) && a !== target && a !== name && C.isGenericTitle(a, mine));
+        return { name, target, rows, generic };
+    }
+
+    /** 概览那一行用的数字 */
+    function aliasCounts() {
+        const v = aliasView(State.settings.protagonistAliases || [], State.settings.aliasBlacklist || []);
+        return { on: v.rows.length, off: (State.settings.aliasBlacklist || []).length, target: v.target };
+    }
+
+    function openAliases() {
+        if (!collectFields()) return toast('有设置项格式不对，先改好再打开', 'error');
+        aliasUi.mine = [...(State.settings.protagonistAliases || [])];
+        aliasUi.off = [...(State.settings.aliasBlacklist || [])];
+        aliasUi.opened = [...aliasUi.off];
+        $('nim-al-add').value = '';
+        renderAliasEdit();
+        $('nim-al').hidden = false;
+    }
+
+    function renderAliasEdit() {
+        const v = aliasView(aliasUi.mine, aliasUi.off);
+        $('nim-al-count').textContent = `会换 ${v.rows.length} 个${aliasUi.off.length ? `，不换 ${aliasUi.off.length} 个` : ''}`;
+        $('nim-al-target').textContent = v.target;
+        $('nim-al-list').innerHTML = v.rows.length
+            ? v.rows
+                  .map(
+                      (r) => `<li class="nim-al-row"><div class="nim-al-main"><b>${esc(r.alias)}</b><span class="nim-muted">${esc(r.from)} · ${esc(r.by)}</span></div>${
+                          r.isName ? '<span class="nim-muted nim-al-fixed">在设置里改</span>' : `<button class="nim-btn sm danger-ghost" data-al-del="${esc(r.alias)}">不换这个</button>`
+                      }</li>`,
+                  )
+                  .join('')
+            : `<li class="nim-empty">还没有称呼。${State.engine ? '' : '开始处理后，'}AI 每处理一层会把认出来的主角称呼加到这里，也可以在下面手动加。</li>`;
+        $('nim-al-off-box').hidden = !aliasUi.off.length;
+        $('nim-al-off').innerHTML = aliasUi.off.map((a) => `<li class="nim-al-row off"><div class="nim-al-main"><b>${esc(a)}</b><span class="nim-muted">照原样保留，AI 再报也不收</span></div><button class="nim-btn sm" data-al-back="${esc(a)}">恢复替换</button></li>`).join('');
+        $('nim-al-gen-box').hidden = !v.generic.length;
+        $('nim-al-gen').innerHTML = v.generic.map((a) => `<button class="nim-chip" data-al-force="${esc(a)}" title="点一下改成也要换">${esc(a)}</button>`).join('');
+    }
+
+    function aliasEditOp(kind, a) {
+        const t = String(a || '').trim();
+        if (!t) return;
+        const drop = (list) => list.filter((x) => x !== t);
+        if (kind === 'del') {
+            aliasUi.mine = drop(aliasUi.mine);
+            aliasUi.off = [...drop(aliasUi.off), t];
+        } else {
+            // 恢复、手动加、通用称谓也要换：都放进「你填的」，这样身份称谓也照你说的换
+            aliasUi.off = drop(aliasUi.off);
+            aliasUi.mine = [...drop(aliasUi.mine), t];
+        }
+        renderAliasEdit();
+    }
+
+    function saveAliasEdit() {
+        const pending = $('nim-al-add').value.trim();
+        if (pending) aliasEditOp('add', pending);
+        const gone = aliasUi.off.filter((a) => !aliasUi.opened.includes(a));
+        State.settings.protagonistAliases = [...aliasUi.mine];
+        State.settings.aliasBlacklist = [...aliasUi.off];
+        fillFields();
+        collectFields();
+        $('nim-al').hidden = true;
+        const e = State.engine;
+        // 已经处理过的层里，AI 可能已经把这些称呼写成 {{user}} 了，那部分不会自己变回去：把原文里有这些称呼的层列出来
+        let hit = [];
+        if (gone.length && e) {
+            hit = e.layers
+                .map((l, i) => i)
+                .filter((i) => e.results[i] && e.results[i].status === 'done' && (e.layers[i].paras || []).some((p) => gone.some((a) => String((p && p.text) || p || '').includes(a))));
+        }
+        log(`主角称呼清单已保存：会换 ${aliasView(aliasUi.mine, aliasUi.off).rows.length} 个${gone.length ? `，新增不换 ${gone.map((a) => `「${a}」`).join('、')}` : ''}${hit.length ? `；已处理的层里原文出现过它们的有第 ${hit.slice(0, 30).map((i) => i + 1).join('、')}${hit.length > 30 ? ' 等' : ''} 层（共 ${hit.length} 层），这些层里 AI 已经写成替换名的地方要重做该层才会变回来` : ''}`);
+        toast(hit.length ? `已保存。后面的层和程序替换马上按新的来；已处理的 ${hit.length} 层里 AI 已经换掉的地方要重做才变回来，层号见日志` : '称呼清单已保存，后面的层和导出按新的来', hit.length ? 'warning' : 'success');
+        renderAll();
+    }
+
+    function bindAliasEdit() {
+        const box = $('nim-al');
+        if (!box) return;
+        box.addEventListener('click', (ev) => {
+            if (ev.target === box) return (box.hidden = true);
+            const b = ev.target.closest('button');
+            if (!b) return;
+            if (b.dataset.alDel !== undefined) aliasEditOp('del', b.dataset.alDel);
+            else if (b.dataset.alBack !== undefined) aliasEditOp('add', b.dataset.alBack);
+            else if (b.dataset.alForce !== undefined) aliasEditOp('add', b.dataset.alForce);
+            else if (b.dataset.al === 'add') {
+                aliasEditOp('add', $('nim-al-add').value);
+                $('nim-al-add').value = '';
+            } else if (b.dataset.al === 'save') saveAliasEdit();
+            else if (b.dataset.al === 'cancel') box.hidden = true;
+        });
+        box.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' && ev.target.id === 'nim-al-add') {
+                ev.preventDefault();
+                aliasEditOp('add', ev.target.value);
+                ev.target.value = '';
+            }
+        });
+    }
+
+    function aliasHtml() {
+        return `<div id="nim-al" class="nim-sheet" hidden><div class="nim-sheet-box" role="dialog" aria-label="主角称呼清单">
+          <div class="nim-sheet-head"><b>主角称呼 <span id="nim-al-count" class="nim-muted"></span></b><button class="nim-icon-btn" data-al="cancel" title="关闭">✕</button></div>
+          <div class="nim-sheet-body">
+            <div class="nim-muted">这本书里，下面这些称呼指主角时会换成 <b id="nim-al-target"></b>。不想换的点「不换这个」：之后的层不再换它，AI 再报也不收，程序导出时也不换。已经处理过的层里 AI 已经写进正文的替换不会自己变回去，要重做那一层。</div>
+            <ul id="nim-al-list" class="nim-gl-list"></ul>
+            <div class="nim-row nim-al-addrow"><input id="nim-al-add" class="nim-input" placeholder="手动加一个要换的称呼" enterkeyhint="done"><button class="nim-btn sm" data-al="add">添加</button></div>
+            <div id="nim-al-off-box" hidden><div class="nim-sub">不换的称呼</div><ul id="nim-al-off" class="nim-gl-list"></ul></div>
+            <div id="nim-al-gen-box" hidden><div class="nim-sub">AI 报过、但属于通用称谓所以本来就不换的</div><div class="nim-muted">「主人」「少爷」「师兄」这类谁都能被这么叫。确实想换的点一下。</div><div id="nim-al-gen" class="nim-row nim-al-gen"></div></div>
+          </div>
+          <div class="nim-sheet-foot"><span class="nim-grow-sp"></span><button class="nim-btn" data-al="cancel">取消</button><button class="nim-btn primary" data-al="save">保存</button></div>
+        </div></div>`;
+    }
+
+    // ============================================
     // 和原文不同的事实（剧情改写的账本）：看、改、删、加
     // ============================================
 
@@ -8013,6 +8173,12 @@ onmessage = async (e) => {
         if ($('nim-tpl-state2')) $('nim-tpl-state2').textContent = `表格模板：${tplText}`;
         const wbN = State.seedWorldbook ? Object.values(State.seedWorldbook).reduce((a, x) => a + Object.keys(x).length, 0) : 0;
         setRes('nim-res-wb', wbN, wbN ? `${wbN} 条` : '可选，从头建');
+        try {
+            const ac = aliasCounts();
+            setRes('nim-res-alias', ac.on, ac.on ? `${ac.on} 个会换成 ${ac.target}${ac.off ? `，${ac.off} 个不换` : ''}` : 'AI 处理时会自己认，认出来的在这里看、删');
+        } catch (err) {
+            /* 算不出来就不显示 */
+        }
         const gNow = e ? (e.finalState().glossary || []).length : 0;
         const gSeed = (State.seedGlossary || []).length;
         const facts = currentLedgerRows();
@@ -8288,6 +8454,7 @@ onmessage = async (e) => {
             `<button id="nim-gloss-edit" class="nim-btn sm">查看和编辑</button><button id="nim-gloss-nt" class="nim-btn sm">从小说翻译读取</button><label class="nim-btn sm">导入<input type="file" id="nim-gloss-file" accept=".json,.txt" hidden></label><button id="nim-gloss-clear" class="nim-btn ghost sm">清除</button>`,
         )}
         ${res('nim-res-cmp', '', '对照原文（校对译文）', `<label class="nim-btn sm">导入<input type="file" id="nim-cmp-file" accept=".txt,.epub" hidden></label><button id="nim-cmp-view" class="nim-btn sm">看章节对齐</button><button id="nim-cmp-clear" class="nim-btn ghost sm">清除</button>`)}
+        ${res('nim-res-alias', '', '主角称呼（哪些会换掉）', `<button id="nim-alias-edit" class="nim-btn sm">查看和删改</button>`)}
         ${res('nim-res-ledger', '', '和原文不同的事实', `<button id="nim-ledger-edit" class="nim-btn sm">查看和编辑</button>`)}
         ${res('nim-res-layer', '', '分层与清洗', `<button id="nim-cleanlog" class="nim-btn sm">查看清掉的内容</button><button class="nim-btn sm" data-goto="nim-sec-file">设置</button>`)}
       </div>
@@ -8358,7 +8525,7 @@ onmessage = async (e) => {
       <div class="nim-set-list">
       ${card('preset', '酒馆预设', '导入后每个条目可以开关、拖动排序、编辑；预设方案库所有小说共用', presetHtml())}
       ${card('rewrite', '改写与剧情改写', '扩写比例、改写要求、剧情改写规则、审阅', f('rewrite') + '<div class="nim-row"><button id="nim-ledger-edit2" class="nim-btn sm">查看和编辑「和原文不同的事实」</button></div>' + resetAll('rewrite'))}
-      ${card('alias', '主角与标签', '主角替换、词语替换、标题和正文标签', f('alias') + resetAll('alias'))}
+      ${card('alias', '主角与标签', '主角替换、词语替换、标题和正文标签', '<div class="nim-row"><button id="nim-alias-edit2" class="nim-btn sm">查看和删改主角称呼清单</button></div>' + f('alias') + resetAll('alias'))}
       ${card('translate', '翻译、标题与插图', '外文翻译、术语表、标题格式、EPUB 插图', f('translate') + '<div class="nim-row"><button id="nim-gloss-edit2" class="nim-btn sm">查看和编辑术语表</button></div>' + resetAll('translate'))}
       ${card('wb', '世界书', '提取分类、每层摘要', f('worldbook') + '<div class="nim-sub">提取哪些分类</div>' + categoriesHtml() + resetAll('worldbook'))}
       ${card('stwb', '酒馆世界书（输出要求）', '把酒馆里开着的世界书当作写作要求发给 AI', f('stwb') + stWorldsHtml())}
@@ -8480,6 +8647,7 @@ onmessage = async (e) => {
   ${replacePreviewHtml()}
   ${glossaryHtml()}
   ${ledgerHtml()}
+  ${aliasHtml()}
   ${findSheetHtml()}
   ${sourceSheetHtml()}
   ${liveViewerHtml()}
@@ -8839,6 +9007,15 @@ select.nim-input{appearance:auto;}
 .nim-heat th{padding:3px 6px;color:var(--muted);font-weight:500;white-space:nowrap;text-align:left;}
 .nim-heat td{min-width:26px;padding:3px 4px;text-align:center;background:rgba(106,168,255,calc(var(--h) * .75));color:var(--text);border:1px solid var(--line);}
 .nim-gl-arrow{color:var(--muted);}
+.nim-al-row{display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--line);}
+.nim-al-row.off{opacity:.8;}
+.nim-al-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
+.nim-al-main b{word-break:break-all;}
+.nim-al-main .nim-muted{font-size:12px;}
+.nim-al-fixed{font-size:12px;flex:none;}
+.nim-al-addrow .nim-input{flex:1;min-width:0;}
+.nim-al-addrow .nim-btn{flex:none;}
+.nim-al-gen{flex-wrap:wrap;margin-top:6px;}
 .nim-gl-pager{justify-content:center;align-items:center;}
 .nim-wb-list{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:8px;}
 .nim-wb-list li{padding:8px 10px;border-radius:10px;background:var(--surface2);font-size:13px;word-break:break-word;}
@@ -9470,6 +9647,9 @@ button.nim-step:hover{background:var(--surface2);}
         on('nim-gloss-edit2', 'click', openGlossary);
         bindGlossaryEdit();
         on('nim-ledger-edit', 'click', openLedger);
+        on('nim-alias-edit', 'click', openAliases);
+        on('nim-alias-edit2', 'click', openAliases);
+        bindAliasEdit();
         on('nim-ledger-edit2', 'click', openLedger);
         bindLedgerEdit();
         bindMap();
@@ -10366,6 +10546,7 @@ button.nim-step:hover{background:var(--surface2);}
         get _state() {
             return shownInst() ? shownInst()._state : null;
         },
+        _core: C,
         _renderAll: () => shownInst() && shownInst()._renderAll(),
         _bbiPromptHash: (text) => draftInstance()._bbiPromptHash(text),
         _parseEpub: (buf) => draftInstance()._parseEpub(buf),

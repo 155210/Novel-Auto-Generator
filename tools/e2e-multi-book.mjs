@@ -72,7 +72,7 @@ function replyFor(body) {
         `<摘要>${mark}摘要${n}</摘要>`,
         `<补丁>\n</补丁>`,
         `<改写判定>${JSON.stringify({ 触发: false, 规则: '', 说明: '', 回归原文: false })}</改写判定>`,
-        `<称呼></称呼>`,
+        `<称呼>${mark}阿主 / 小少爷</称呼>`,
         `<世界书>${JSON.stringify({ 角色: { [`${mark}角色${n}`]: { 关键词: [`${mark}角色${n}`], 内容: `${mark}角色${n}的设定` } } })}</世界书>`,
         `<表格>${JSON.stringify({ 事件历史: [{ 操作: '插入', 数据: { 事件: `${mark}事件${n}`, 日期: `${mark}日期`, 地点: `${mark}地点`, 情绪: `${mark}情绪` } }] })}</表格>`,
     ].join('\n');
@@ -480,6 +480,53 @@ try {
     await page2.evaluate((id) => window.NovelImporter._hub.openBook(id), ids['丙书']);
     check('第二个页面可以打开没被占用的《丙书》', await page2.evaluate(() => !!document.getElementById('nim-modal') && window.NovelImporter._state.fileName === '丙书.txt'));
     await page2.close();
+
+    // 12. 主角称呼清单：每本书各看各的，删掉的不再换，别的书不受影响
+    const aliasOf = () =>
+        page.evaluate(() => {
+            const S = window.NovelImporter._state;
+            return { on: S.engine.finalState().aliases, off: S.settings.aliasBlacklist, mine: S.settings.protagonistAliases };
+        });
+    await page.evaluate(() => document.getElementById('nim-alias-edit').click());
+    await page.waitForSelector('#nim-al:not([hidden])');
+    let sheet = await page.evaluate(() => ({
+        rows: [...document.querySelectorAll('#nim-al-list .nim-al-row b')].map((b) => b.textContent),
+        gen: [...document.querySelectorAll('#nim-al-gen .nim-chip')].map((b) => b.textContent),
+        all: document.getElementById('nim-al').textContent,
+    }));
+    check('《甲书》的称呼清单里是它自己的称呼，没有别的书的', sheet.rows.join() === '甲书阿主' && !sheet.all.includes('丙书') && !sheet.all.includes('乙书'), JSON.stringify(sheet.rows));
+    check('通用称谓（小少爷）没进会换的清单，单独列出来', sheet.gen.join() === '小少爷', sheet.gen.join());
+    await shot('称呼清单');
+    await page.click('#nim-al-list [data-al-del="甲书阿主"]');
+    await page.fill('#nim-al-add', '甲书外号');
+    await page.click('#nim-al [data-al="add"]');
+    sheet = await page.evaluate(() => ({
+        rows: [...document.querySelectorAll('#nim-al-list .nim-al-row b')].map((b) => b.textContent),
+        off: [...document.querySelectorAll('#nim-al-off .nim-al-row b')].map((b) => b.textContent),
+    }));
+    check('点「不换这个」后它挪到不换的一栏，手动加的进了清单', sheet.rows.join() === '甲书外号' && sheet.off.join() === '甲书阿主', JSON.stringify(sheet));
+    await shot('称呼清单-删了一个');
+    await page.click('#nim-al [data-al="save"]');
+    let al = await aliasOf();
+    check('保存后《甲书》不再换删掉的称呼，手动加的生效', al.on.join() === '甲书外号' && al.off.join() === '甲书阿主' && al.mine.join() === '甲书外号', JSON.stringify(al));
+    check('设置页里两个输入框跟着变了', await page.evaluate(() => document.getElementById('nim-f-aliasBlacklist').value === '甲书阿主' && document.getElementById('nim-f-protagonistAliases').value === '甲书外号'));
+    const prompt = await page.evaluate(() => {
+        const S = window.NovelImporter._state;
+        return window.NovelImporter._core.buildUserNameSection(S.engine.settings, S.engine.finalState(), false);
+    });
+    check('发给 AI 的要求里写明删掉的称呼不换', prompt.includes('甲书阿主'), prompt.slice(0, 200));
+    await page.waitForTimeout(600);
+    await page.evaluate((id) => window.NovelImporter._hub.openBook(id), ids['丙书']);
+    await waitFor(page, () => window.NovelImporter._state.fileName === '丙书.txt');
+    al = await aliasOf();
+    check('《丙书》的称呼不受影响', al.on.includes('丙书阿主') && !al.on.join().includes('甲书') && !al.off.length && !al.mine.length, JSON.stringify(al));
+    await page.reload();
+    await page.evaluate(() => window.NovelImporter.open());
+    await page.waitForSelector('#nim-shelf');
+    await page.evaluate((id) => window.NovelImporter._hub.openBook(id), ids['甲书']);
+    await waitFor(page, () => window.NovelImporter._state && window.NovelImporter._state.fileName === '甲书.txt' && !!window.NovelImporter._state.engine);
+    al = await aliasOf();
+    check('刷新后《甲书》删掉的称呼还是不换', al.on.join() === '甲书外号' && al.off.join() === '甲书阿主', JSON.stringify(al));
 
     check('整个过程页面没有报错', !pageErrors.length, pageErrors.slice(0, 3).join('\n     '));
 } catch (e) {
