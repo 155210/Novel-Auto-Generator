@@ -119,3 +119,27 @@ describe('导入后核对楼层', () => {
         expect(saved).toBe(1);
     });
 });
+
+describe('一键导入：同名世界书', () => {
+    it('能列出酒馆里现有的世界书名字；查不到给 null', async () => {
+        const { ST } = setup({ original: true });
+        const ctx = globalThis.SillyTavern.getContext();
+        ctx.getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
+        const oldFetch = globalThis.fetch;
+        try {
+            let asked = '';
+            globalThis.fetch = async (url) => {
+                asked = url;
+                return { ok: true, json: async () => ({ world_names: ['甲', '乙'] }) };
+            };
+            expect(await ST.listWorldbookNames()).toEqual(['甲', '乙']);
+            expect(asked).toBe('/api/settings/get');
+            globalThis.fetch = async () => {
+                throw new Error('断网');
+            };
+            expect(await ST.listWorldbookNames()).toBe(null);
+        } finally {
+            globalThis.fetch = oldFetch;
+        }
+    });
+});

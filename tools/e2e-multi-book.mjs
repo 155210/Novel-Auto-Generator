@@ -528,6 +528,89 @@ try {
     al = await aliasOf();
     check('刷新后《甲书》删掉的称呼还是不换', al.on.join() === '甲书外号' && al.off.join() === '甲书阿主', JSON.stringify(al));
 
+    // 12. 导出的文件里没有密钥；选错文件当配置导入不会把设置冲掉
+    // 密钥从输入框填（和用户操作一样；导出前会从界面重新收一遍设置）
+    await page.evaluate(() => {
+        window.NovelImporter.switchTab('settings');
+        const put = (el, v) => {
+            el.value = v;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        put(document.getElementById('nim-f-apiKey'), 'sk-E2E-MAIN-SECRET');
+        put(document.querySelector('#nim-modal [data-map-set="mapScanKey"]'), 'sk-E2E-SCAN-SECRET');
+    });
+    const keysIn = await page.evaluate(() => [window.NovelImporter._state.settings.apiKey, window.NovelImporter._state.settings.mapScanKey].join('|'));
+    check('两个密钥填进了设置', keysIn === 'sk-E2E-MAIN-SECRET|sk-E2E-SCAN-SECRET', keysIn);
+    const grab = async (sel) => {
+        const [dl] = await Promise.all([page.waitForEvent('download'), page.evaluate((s) => document.querySelector(s).click(), sel)]);
+        return readFile(await dl.path(), 'utf8');
+    };
+    const taskFile = await grab('#nim-task-export');
+    const taskJson = JSON.parse(taskFile);
+    check('导出的任务进度里没有接口密钥、接口地址，书的内容和这本书自己的设置都在', !taskFile.includes('sk-E2E') && !taskFile.includes('/v1') && !('apiKey' in taskJson.engine.settings) && taskJson.text.includes('甲书') && taskJson.engine.results.length === LAYERS && taskJson.settings.aliasBlacklist.join() === '甲书阿主');
+    const cfgFile = await grab('#nim-cfg-export');
+    check('导出的配置里没有两个接口的密钥', !cfgFile.includes('sk-E2E') && cfgFile.includes('mock-model') && !('apiKey' in JSON.parse(cfgFile)) && !('mapScanKey' in JSON.parse(cfgFile)));
+    const stored = await page.evaluate(
+        (id) =>
+            new Promise((res) => {
+                const req = indexedDB.open('NovelImporterDB', 1);
+                req.onsuccess = async (e) => {
+                    await window.NovelImporter._hub.state.instances.get(id).saveNow();
+                    const g = e.target.result.transaction(['task'], 'readonly').objectStore('task').get('book:' + id);
+                    g.onsuccess = () => res(JSON.stringify(g.result.value));
+                };
+            }),
+        ids['甲书'],
+    );
+    check('存在浏览器里的这本书的进度里也没有密钥', !stored.includes('sk-E2E') && stored.includes('甲书'));
+    const settingsBefore = await page.evaluate(() => JSON.stringify(window.NovelImporter._state.settings));
+    await page.evaluate(() => (window.__toasts.length = 0));
+    await page.setInputFiles('#nim-cfg-import', { name: '某本世界书.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ entries: { 0: { uid: 0, key: ['甲'], content: '乙' } } }), 'utf8') });
+    await waitFor(page, () => window.__toasts.some((t) => t.startsWith('error:配置导入失败')));
+    check('把世界书文件当配置导入：报错，设置原样不动', (await page.evaluate(() => JSON.stringify(window.NovelImporter._state.settings))) === settingsBefore);
+    await page.setInputFiles('#nim-cfg-import', { name: '配置.json', mimeType: 'application/json', buffer: Buffer.from(cfgFile, 'utf8') });
+    await waitFor(page, () => window.__toasts.some((t) => t.startsWith('success:配置已导入')));
+    const afterCfg = await page.evaluate(() => {
+        const s = window.NovelImporter._state.settings;
+        return [s.apiKey, s.mapScanKey, s.aliasBlacklist.join()].join('|');
+    });
+    check('导入自己导出的配置：密钥留着现在的，这本书的主角设置不动', afterCfg === 'sk-E2E-MAIN-SECRET|sk-E2E-SCAN-SECRET|甲书阿主', afterCfg);
+
+    // 13. 书架上连点两下「开始」：一本书只有一个引擎在跑，不会同一层发两次请求
+    await page.evaluate(() => window.NovelImporter._hub.showShelf());
+    await page.waitForSelector('#nim-shelf');
+    await page.setInputFiles('#nim-shelf-file', { name: '乙书.txt', mimeType: 'text/plain', buffer: Buffer.from(novel('乙书'), 'utf8') });
+    await waitFor(page, () => window.NovelImporter._state && window.NovelImporter._state.fileName === '乙书.txt' && !!window.NovelImporter._state.engine);
+    // 不停下来等审阅，一口气跑完
+    await page.evaluate(() => {
+        const S = window.NovelImporter._state;
+        S.settings.reviewMode = 'off';
+        S.engine.settings.reviewMode = 'off';
+        return Promise.all([...window.NovelImporter._hub.state.instances.values()].map((i) => i.saveNow()));
+    });
+    await page.reload();
+    await page.evaluate(() => window.NovelImporter.open());
+    await page.waitForSelector('#nim-shelf');
+    const seenB = () => seen.filter((s) => s.marks[0] === '乙书').length;
+    const beforeB = seenB();
+    gate('乙书', true);
+    const twice = await page.evaluate(() => {
+        const card = [...document.querySelectorAll('#nim-shelf-list .nim-book')].find((c) => c.textContent.includes('乙书'));
+        const btn = card && card.querySelector('[data-act="start"]');
+        if (!btn) return false;
+        btn.click();
+        btn.click();
+        return true;
+    });
+    check('刷新后书架上《乙书》有「开始」按钮', twice);
+    await page.waitForTimeout(2000);
+    check('连点两下「开始」：《乙书》同一时间只发了一个请求', seenB() - beforeB === 1, `多了 ${seenB() - beforeB} 个请求`);
+    gate('乙书', false);
+    await waitFor(page, (n) => window.NovelImporter._hub.bookList().some((b) => b.name === '乙书' && b.done === n && !b.running), LAYERS);
+    check('《乙书》跑完，每层只请求了一次', seenB() - beforeB === LAYERS, `${LAYERS} 层，请求了 ${seenB() - beforeB} 次`);
+    check('假接口每次收到的都只有一本书的内容', !problems.length, problems.slice(0, 3).join('；'));
+
     check('整个过程页面没有报错', !pageErrors.length, pageErrors.slice(0, 3).join('\n     '));
 } catch (e) {
     check('测试跑完整', false, String(e && e.stack ? e.stack : e));

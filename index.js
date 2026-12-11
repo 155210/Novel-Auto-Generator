@@ -189,17 +189,27 @@ function bindEvents() {
         }
     });
 
+    // 加载只做一次：还没加载完又点了一下入口，等的是同一次。
+    // 各加载各的话每个脚本会执行两遍，第二遍会把第一遍建好的书架和里面打开着的书整个换掉
+    let novelImporterLoading = null;
     $('#nag-btn-novel-importer').on('click', async () => {
         if (typeof window.NovelImporter === 'undefined') {
             try {
-                toastr.info('正在加载小说导入改写模块...');
-                if (typeof window.EpubToTxt === 'undefined') await loadScript('epubToTxt.js').catch(() => {});
-                await loadScript('novelImporter/proofread.js');
-                await loadScript('novelImporter/core.js');
-                await loadScript('novelImporter/plotMap.js');
-                await loadScript('novelImporter/stBridge.js');
-                await loadScript('novelImporter/ui.js');
+                if (!novelImporterLoading) {
+                    toastr.info('正在加载小说导入改写模块...');
+                    novelImporterLoading = (async () => {
+                        if (typeof window.EpubToTxt === 'undefined') await loadScript('epubToTxt.js').catch(() => {});
+                        await loadScript('novelImporter/proofread.js');
+                        await loadScript('novelImporter/core.js');
+                        await loadScript('novelImporter/plotMap.js');
+                        await loadScript('novelImporter/stBridge.js');
+                        await loadScript('novelImporter/ui.js');
+                    })();
+                }
+                await novelImporterLoading;
             } catch (e) {
+                // 这次没加载成：下次点入口重新来
+                novelImporterLoading = null;
                 toastr.error('小说导入改写模块加载失败');
                 console.error('[NovelGen] 加载 novelImporter 失败:', e);
                 return;

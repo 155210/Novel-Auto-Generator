@@ -529,6 +529,35 @@
             .join('\n');
     }
 
+    /** 「AI 提议改写点」「整体改写方案」里发出去的剧情地图默认最多多少字（设置里能改） */
+    const MAP_PROMPT_CHARS = 80000;
+
+    /**
+     * 整本书的剧情地图，控制在 maxChars 字以内（长篇几百上千层，全发详细版会超出模型上下文、请求直接失败）。
+     * 放不下就一级一级压：详细版 → 只有带雷点的层详细、其余一句话 → 每层一句话 → 每层一句话再截短。
+     * 返回 { text, level, chars, full }：level 0 是没压，1/2/3 对应上面三级；full 是详细版本来有多少字。
+     */
+    function mapLinesFit(layers, plan, maxChars = MAP_PROMPT_CHARS) {
+        const max = Math.max(2000, Math.floor(Number(maxChars)) || MAP_PROMPT_CHARS);
+        const detail = mapLines(layers, plan, { detail: true });
+        const full = detail.length;
+        if (full <= max) return { text: detail, level: 0, chars: full, full };
+        const one = (l, withDetail) => mapLines([l], plan, { detail: withDetail });
+        const toxicOf = (l) => {
+            const s = layerPlan(plan, l.index).scan;
+            return !!(s && s.toxic && s.toxic.length);
+        };
+        const mixed = layers.map((l) => one(l, toxicOf(l))).join('\n');
+        if (mixed.length <= max) return { text: mixed, level: 1, chars: mixed.length, full };
+        const brief = layers.map((l) => one(l, false));
+        const briefText = brief.join('\n');
+        if (briefText.length <= max) return { text: briefText, level: 2, chars: briefText.length, full };
+        // 还放不下：每层平均分到多少字就截到多少字（至少留 12 个字，保住层号和开头）
+        const per = Math.max(12, Math.floor(max / Math.max(1, layers.length)) - 1);
+        const cut = brief.map((t) => (t.length > per ? `${t.slice(0, per - 1)}…` : t)).join('\n');
+        return { text: cut, level: 3, chars: cut.length, full };
+    }
+
     /**
      * 整本书的原剧情（预扫描结果），给用户复制出去单独问 AI。
      * 每层：一句话、摘要、出场人物、关系变化；没扫描的层标出来。
@@ -551,14 +580,14 @@
         return { text: `${head}\n\n${lines.join('\n\n')}`, missing };
     }
 
-    function buildSuggestPrompt(layers, plan, { preference = '', toxicRules = '', protagonist = '', judgeNotes = '' } = {}) {
+    function buildSuggestPrompt(layers, plan, { preference = '', toxicRules = '', protagonist = '', judgeNotes = '', maxChars } = {}) {
         return `你是网文编辑。下面是一部长篇小说按层整理的剧情地图（每层一句话概括、摘要，标了读者的雷点和涉及的人）。读者想改掉不喜欢的剧情，请找出最值得改的层，给出具体改法。
 ${protagonist ? `\n本书主角是「${protagonist}」。主角自己的感情戏、亲热戏不是雷点。\n` : ''}
 ## 读者的偏好和雷点
 ${preference || toxicRules || DEFAULT_TOXIC}${judgeNotes ? `\n${judgeNotes}` : ''}
 
 ## 剧情地图
-${mapLines(layers, plan, { detail: true })}
+${mapLinesFit(layers, plan, maxChars).text}
 
 ## 要求
 - 只挑真正需要改的层，按层号从小到大，最多 30 条
@@ -570,7 +599,7 @@ ${mapLines(layers, plan, { detail: true })}
     }
 
     /** 整体改写：AI 通读全书剧情地图，按用户要求（比如改掉某个底层设定）出新设定和要跟着改的层 */
-    function buildOverallPrompt(layers, plan, { request = '', protagonist = '', prev = null, feedback = [] } = {}) {
+    function buildOverallPrompt(layers, plan, { request = '', protagonist = '', prev = null, feedback = [], maxChars } = {}) {
         // prev：上一版方案；feedback：读者对方案提过的意见（按先后，最后一条是这次的）
         const revise = !!(prev && feedback.length);
         const prevText = revise
@@ -582,7 +611,7 @@ ${protagonist ? `\n本书主角是「${protagonist}」。\n` : ''}
 ${request}
 ${prevText}
 ## 剧情地图
-${mapLines(layers, plan, { detail: true })}
+${mapLinesFit(layers, plan, maxChars).text}
 
 ## 要求
 - 先想清楚：原来的设定是什么、改成什么，哪些人物关系、情节动机、后续事件要跟着变，怎样改动最小又前后自洽
@@ -610,24 +639,32 @@ ${mapLines(layers, plan, { detail: true })}
         return [g, lines.length ? `对具体改写点的意见：\n${lines.join('\n')}` : ''].filter(Boolean).join('\n');
     }
 
-    function parseOverallResponse(raw, parseLooseJson) {
+    /** layerCount：这本书一共多少层（给了就把层号超出范围的改写点去掉） */
+    function parseOverallResponse(raw, parseLooseJson, layerCount) {
         const j = parseLooseJsonObject(raw, parseLooseJson);
         const str = (v) => String(v ?? '').trim();
         const arr = (v) => (Array.isArray(v) ? v : v ? [v] : []);
         return {
             idea: str(j.思路 ?? j.idea),
             facts: arr(j.新设定 ?? j.facts).map(str).filter(Boolean),
-            points: parseSuggestResponse(JSON.stringify(arr(j.改写点 ?? j.points))),
+            points: parseSuggestResponse(JSON.stringify(arr(j.改写点 ?? j.points)), null, layerCount),
         };
     }
 
-    function parseSuggestResponse(raw, parseLooseJson) {
+    /**
+     * layerCount：这本书一共多少层。给了的话，层号超出范围的改写点（AI 编出来的层）不要：
+     * 采用以后它会写进一个不存在的层，界面上看不到也删不掉；「接回」超出范围或者不在开始层之后的，当成没写接回。
+     * 返回的数组上带 dropped：去掉了几条。
+     */
+    function parseSuggestResponse(raw, parseLooseJson, layerCount) {
         const s = String(raw || '');
         const a = s.indexOf('[');
         const b = s.lastIndexOf(']');
         if (a < 0 || b <= a) throw new Error('回复里没有 JSON 数组');
         const arr = parseLooseJson ? parseLooseJson(s.slice(a, b + 1)) : JSON.parse(s.slice(a, b + 1));
-        return (Array.isArray(arr) ? arr : [])
+        const total = Number.isFinite(Number(layerCount)) && Number(layerCount) > 0 ? Math.floor(Number(layerCount)) : Infinity;
+        const all = (Array.isArray(arr) ? arr : [])
+            .filter((x) => x && typeof x === 'object')
             .map((x) => ({
                 layer: Math.max(0, (parseInt(x.层 ?? x.layer, 10) || 1) - 1),
                 resume: parseInt(x.接回 ?? x.resume, 10) ? parseInt(x.接回 ?? x.resume, 10) - 1 : null,
@@ -635,6 +672,12 @@ ${mapLines(layers, plan, { detail: true })}
                 change: String(x.改法 ?? x.change ?? '').trim(),
             }))
             .filter((x) => x.change);
+        const list = all
+            .filter((x) => x.layer < total)
+            .map((x) => (x.resume !== null && (x.resume >= total || x.resume < x.layer) ? { ...x, resume: null } : x));
+        // 不可枚举：比较、展开、存进规划时它不跟着走
+        Object.defineProperty(list, 'dropped', { value: all.length - list.length, enumerable: false });
+        return list;
     }
 
     /** D5/D8：按指令给一段层出新大纲，variants 个方案 */
@@ -889,6 +932,8 @@ ${after || '（到结尾）'}
         plotDigest,
         buildSuggestPrompt,
         buildOverallPrompt,
+        mapLinesFit,
+        MAP_PROMPT_CHARS,
         parseOverallResponse,
         pointKey,
         bumpPlanGen,

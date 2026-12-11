@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.7.2';
+    const VERSION = '1.7.3';
 
     // ============================================
     // 默认配置
@@ -232,7 +232,7 @@ P段号 |  | ++新段落          在该段之后另起一段
         protagonistAliases: [],
         aliasBlacklist: [],
         aliasMode: 'user', // user：{{user}}；persona：酒馆当前 user 名字；custom：自定义
-        aliasTarget: 'fary',
+        aliasTarget: '',
         // mixed：主角全名导出时由程序直接换，昵称、外号、尊称和下面列出的易混称呼交给 AI 按语境换
         // ai：全部交给 AI；text：全部由程序按称呼直接换
         aliasReplaceBy: 'mixed',
@@ -1715,6 +1715,13 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         }
 
         let divergence = { triggered: false, rule: '', note: '', resume: false, facts: [], dropFacts: [] };
+        // 写到一半就断了：不能当成「没触发」往下走（触发了的话写好的改写正文会被丢掉）
+        if (judge.found && !judge.closed) {
+            if (opts.lenient) {
+                warnings.push('<改写判定> 没写完（回复被截断），已按有没有 <改写正文> 判断');
+                divergence.triggered = !opts.translate && rewritten.closed && !!rewritten.content;
+            } else errors.push('<改写判定> 被截断');
+        }
         if (judge.closed && judge.content) {
             try {
                 const j = parseLooseJson(judge.content);
@@ -1823,7 +1830,8 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             // 只认一个短名字；「无」「未知」之类当没认出来
             protagonist: (() => {
                 const n = hero.closed ? hero.content.split(/[/／、,，\n]/)[0].trim() : '';
-                return n && n.length <= 12 && !/^(无|未知|不明|不确定|空)$/.test(n) && !/[看不出留]/.test(n) ? n : '';
+                // 「看不出」「不确定」「留空」这类说法当没认出来；只按整句认，名字里带这些字的（楚留香、岳不群）照常认
+                return n && n.length <= 12 && !/^(无|未知|不明|不详|不确定|不清楚|不知道|空|留空|暂无|没有|看不出(来)?|认不出(来)?)[。.]?$/.test(n) && !/看不出|认不出|不确定|无法(判断|确定)|未(提及|出现|知)/.test(n) ? n : '';
             })(),
         };
     }
@@ -2166,15 +2174,17 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
     }
 
     /** 世界书「角色」里别人的名字和别称：程序换主角称呼时用来防误换 */
-    function otherCharacterNames(state, aliases) {
+    function otherCharacterNames(state, aliases, hero) {
         const mine = new Set(aliases || []);
+        // 主角是谁：手填的原名优先，没填才用 AI 认出来的
+        const me = String(hero || '').trim() || protagonistOfState(state);
         const out = [];
         for (const [cat, items] of Object.entries((state && state.worldbook) || {})) {
             if (!/角色|人物/.test(cat)) continue;
             for (const [name, e] of Object.entries(items || {})) {
                 const ks = [name, ...((e && e.关键词) || [])].map((k) => String(k || '').trim()).filter(Boolean);
                 // 主角自己的条目跳过
-                if (ks.some((k) => mine.has(k)) && ks.some((k) => k === protagonistOfState(state))) continue;
+                if (me && ks.some((k) => mine.has(k)) && ks.some((k) => k === me)) continue;
                 out.push(...ks.filter((k) => !mine.has(k)));
             }
         }
@@ -2720,6 +2730,8 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             .replace(/[\r\n]+/g, ' ')
             .replace(/,/g, '，')
             .replace(/["“”]/g, '')
+            // 反斜杠在 <tableEdit> 指令里会把后面的引号转义掉，换成全角
+            .replace(/\\/g, '＼')
             .replace(/-{2,}/g, '—')
             .trim();
     }
@@ -3504,7 +3516,8 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
         const replayCache = { sig: '', states: [], refs: [] };
 
         function replay(upTo) {
-            const sig = JSON.stringify(settings) + '|' + E.layers.length + '|' + (E.wbEditsVer || 0);
+            // 预设方案库、模型列表和重放结果无关，又可能有几 MB：不算进签名（每次重放都要拼一遍签名）
+            const sig = JSON.stringify(settings, (k, v) => (k === 'presetLibrary' || k === 'apiModels' ? undefined : v)) + '|' + E.layers.length + '|' + (E.wbEditsVer || 0);
             const gloss = cfg.seedGlossary;
             const removed = cfg.glossaryRemoved;
             const ledger = [cfg.ledgerManual, cfg.ledgerRemoved];
@@ -3686,7 +3699,9 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const tail = fresh.slice(k);
             if (!tail.join('').trim()) return { added: 0, from: E.layers.length };
             const base = E.layers.length;
-            const idBase = Math.max(0, ...E.layers.flatMap((l) => l.paras.map((p) => p.id || 0)));
+            // 不能用 Math.max(...数组)：大书有十几万段，展开成参数会爆栈
+            let idBase = 0;
+            for (const l of E.layers) for (const p of l.paras) if ((p.id || 0) > idBase) idBase = p.id;
             const add = splitLayers(tail, { ...settings, wholeChapters: !!cfg.compareSource }).map((l, n) => ({
                 ...l,
                 index: base + n,
@@ -3945,6 +3960,8 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                 const text = addUsage(r, messages, res);
                 rec.raw = text;
                 if (res && typeof res === 'object' && res.think) rec.think = String(res.think);
+                // 接口说到了最大输出长度（length），或者没等到任何结束标记连接就关了（noend）
+                if (res && typeof res === 'object' && res.truncated) rec.truncated = String(res.truncated);
                 if (r && r.tokens) rec.tokens = { input: r.tokens.input - before.input, output: r.tokens.output - before.output, cached: r.tokens.cached - before.cached, estimated: r.tokens.estimated };
                 return text;
             } catch (e) {
@@ -4015,7 +4032,7 @@ ${todo.map((t) => `### ${t.key}\n【旧内容】\n${t.old}\n【本层新信息�
                 }
                 if (missed.length) emit('layer-warn', { index: i, warnings: [`世界书：${missed.join('、')} 没合并成功，新信息先接在旧内容后面，之后发全文时再整条更新`] });
             } catch (e) {
-                if (String(e.message || e) === 'ABORTED') throw e;
+                if (String(e.message || e) === 'ABORTED' || E.stopRequested) throw new Error('ABORTED');
                 for (const t of todo) t.item._append = true;
                 emit('layer-warn', { index: i, warnings: [`世界书合并旧条目失败（${String(e.message || e)}），新信息先接在旧内容后面，之后发全文时再整条更新：${todo.map((t) => t.key).join('、')}`] });
             }
@@ -4047,7 +4064,8 @@ ${blocks}`;
                 }
                 return out;
             } catch (e) {
-                if (String(e.message || e) === 'ABORTED') throw e;
+                // 修格式的请求进行中点了停止：这层不能就这么记成完成（坏的那块会直接丢掉）
+                if (String(e.message || e) === 'ABORTED' || E.stopRequested) throw new Error('ABORTED');
                 emit('layer-repair-failed', { index: i, error: String(e.message || e) });
                 return raw;
             }
@@ -4105,6 +4123,8 @@ ${blocks}`;
                 try {
                     raw = await callAndLog(r, req.messages, { layer: i, attempt, prompt: req.prompt });
                 } catch (e) {
+                    // 点了停止，请求被掐断：这不是这层失败，照「已停止」处理（这层回到没开始）
+                    if (E.stopRequested) throw new Error('ABORTED');
                     lastErr = e;
                     emit('layer-retry', { index: i, attempt, error: String(e.message || e) });
                     continue;
@@ -4130,6 +4150,23 @@ ${blocks}`;
                     emit('layer-retry', { index: i, attempt, error: lastErr.message });
                     continue;
                 }
+                // 要了却整块没写的段：接口说回复被截断了就算这次失败重来；否则至少提醒一声（以前是悄悄当成「没有更新」）
+                const missing = missingBlocks(raw, req.prompt);
+                if (missing.length) {
+                    // 「没等到结束标记」不一定真断了（有的中转站从来不发结束标记）：重试过还是这样，最后一次就收下并提醒，不让这层失败
+                    if (mainRec.truncated === 'length' || (mainRec.truncated && attempt < settings.retries)) {
+                        const why = mainRec.truncated === 'length' ? '到了最大输出长度，可以调大「最大输出」或减小每层字数' : '没等到结束标记连接就断了';
+                        lastErr = new Error(`回复被截断（${why}），缺 ${missing.join('、')}`);
+                        mainRec.problem = lastErr.message;
+                        emit('layer-retry', { index: i, attempt, error: lastErr.message });
+                        continue;
+                    }
+                    parsed.warnings.push(`回复里没有 ${missing.join('、')}，这层对应的更新是空的（回复可能被截断，可以点「只重新输出 JSON」补上）`);
+                    emit('layer-warn', { index: i, warnings: [parsed.warnings[parsed.warnings.length - 1]] });
+                } else if (mainRec.truncated === 'length') {
+                    parsed.warnings.push('回复到了最大输出长度被截断：要的几段都在，但最后一段可能没写完，检查一下这层的结尾');
+                    emit('layer-warn', { index: i, warnings: [parsed.warnings[parsed.warnings.length - 1]] });
+                }
                 await mergeUnseenEntries(i, st, parsed, r);
                 finishParsed(i, st, r, raw, parsed);
                 r.status = 'done';
@@ -4144,6 +4181,13 @@ ${blocks}`;
             return r;
         }
 
+        /** 提示词里要了、回复里却整块没有的段（<改写判定>、<世界书>、<表格>） */
+        function missingBlocks(raw, prompt) {
+            const text = dropThinking(raw);
+            const asked = String(prompt || '');
+            return JSON_TAGS.filter((t) => asked.includes(`<${t}>`) && !extractTag(text, t).found).map((t) => `<${t}>`);
+        }
+
         /** 解析成功的回复落到这层：打补丁或整层替换、提交世界书和表格（不改 status） */
         function finishParsed(i, st, r, raw, parsed) {
             r.raw = raw;
@@ -4151,6 +4195,10 @@ ${blocks}`;
             r.warnings = parsed.warnings;
             const layer = E.layers[i];
             const useRewrite = !!parsed.rewrittenText && (layer.translate || st.divergence.active || parsed.divergence.triggered || r.planRewrite);
+            if (parsed.rewrittenText && !useRewrite) {
+                const w = '回复里有 <改写正文>，但 <改写判定> 没写触发，这层没有用它（楼层里是原文加补丁）；要用就按意见重做，或者手动编辑';
+                if (!parsed.warnings.includes(w)) parsed.warnings.push(w);
+            }
             if (useRewrite) {
                 r.finalParas = ensureImageMarkers(layer.paras, splitParagraphs(parsed.rewrittenText));
                 r.patchStats = { applied: 0, failed: [], addedChars: parsed.rewrittenText.length - layer.chars, rewritten: true, translated: !!layer.translate };
@@ -4801,6 +4849,13 @@ ${blocks}`;
             }
             // 没要的那几段照旧用原来解析好的（世界书合并时打的「接在后面」等标记在里面，重新解析会丢，条目会被整条换掉）
             const op = old.parsed || {};
+            // 正文没动：标题、摘要、补丁（连同「已撤销」「已放行」的标记）都沿用现在的，手动改过的不会变回去
+            if (old.parsed) {
+                parsed.title = op.title;
+                parsed.summary = op.summary;
+                if (Array.isArray(op.patches)) parsed.patches = op.patches;
+                if (op.badPatchLines) parsed.badPatchLines = op.badPatchLines;
+            }
             if (!tags.includes('世界书') && op.worldbook) parsed.worldbook = op.worldbook;
             if (!tags.includes('表格') && op.tableOps) parsed.tableOps = op.tableOps;
             if (part !== 'all') parsed.warnings = parsed.warnings.filter((w) => tags.some((t) => String(w).includes(t)));
@@ -4914,6 +4969,84 @@ ${blocks}`;
             return { applied, left: left.length };
         }
 
+        /**
+         * 用户手动确认没对上的补丁：只放行「超过字数」的那些（锚点对不上的放行了也打不上去）。
+         * k 是 patchStats.failed 里的下标，不传就全部放行。返回放行了几条。
+         * 正文还是补丁原样打出来的样子：带上这几条重新打一遍（位置最准）；
+         * 之后手动改过、按要求改过：只在现在的正文里找到那句话插进去，别的修改不动。可以撤销。
+         */
+        function forcePatches(i, k) {
+            if (E.running || E.editing.has(i)) throw new Error('这层正在处理中');
+            const r = E.results[i];
+            if (!r || r.status !== 'done' || !r.patchStats || r.patchStats.rewritten || !r.parsed || !r.finalParas) return 0;
+            const failed = r.patchStats.failed || [];
+            const picked = failed.filter((f, n) => (k === undefined || n === k) && f.patch && /超过 \d+ 字/.test(f.reason));
+            if (!picked.length) return 0;
+            const same = (p, q) => p.pid === q.pid && p.op === q.op && p.anchor === q.anchor && p.text === q.text;
+            const layer = E.layers[i];
+            const rules = r.appliedReplace ? parseWordReplace(r.appliedReplace) : [];
+            const opts = { maxPatchChars: settings.maxPatchChars, nameForms: r.patchNames };
+            const build = (list) => {
+                const ap = applyPatches(layer.paras, list.filter((x) => !x.reverted), opts);
+                return { ...ap, paras: rules.length ? ap.paras.map((t) => applyWordReplace(t, rules)) : ap.paras };
+            };
+            const oldPatches = r.parsed.patches || [];
+            const untouched = build(oldPatches).paras.join('\n') === r.finalParas.join('\n');
+            let nr;
+            let n = 0;
+            if (untouched) {
+                const used = new Set();
+                const patches = oldPatches.map((p) => {
+                    const f = picked.find((x) => !used.has(x) && !p.force && same(p, x.patch));
+                    if (!f) return p;
+                    used.add(f);
+                    n++;
+                    return { ...p, force: true };
+                });
+                if (!n) return 0;
+                const ap = build(patches);
+                nr = { ...r, parsed: { ...r.parsed, patches }, finalParas: ap.paras, markedParas: null, patchStats: { ...r.patchStats, applied: ap.applied, failed: ap.failed, addedChars: ap.addedChars, moved: ap.moved } };
+            } else {
+                const paras = r.finalParas.slice();
+                const names = uniq([...(r.patchNames || []), ...nameFormsOf(replay(i), r.parsed)]);
+                const done = new Set();
+                let added = 0;
+                for (const f of picked) {
+                    const pt = f.patch;
+                    if (!pt.anchor) continue;
+                    const hits = [];
+                    for (let x = 0; x < paras.length && hits.length < 2; x++) {
+                        const h = locateAnchor(paras[x], pt.anchor);
+                        if (h.pos >= 0 || h.reason === '锚点在该段出现多次') hits.push({ x, h });
+                    }
+                    let at = null;
+                    if (hits.length === 1 && hits[0].h.pos >= 0) at = { k: hits[0].x, pos: hits[0].h.pos, len: pt.anchor.length };
+                    else if (!hits.length) at = looseFind(paras.slice(), -1, pt.anchor, { nameForms: names, op: pt.op === 'replace' ? 'replace' : 'after' });
+                    if (!at) continue;
+                    const t = paras[at.k];
+                    if (pt.op === 'para') paras.splice(at.k + 1, 0, pt.text);
+                    else if (pt.op === 'after') paras[at.k] = t.slice(0, at.pos + at.len) + pt.text + t.slice(at.pos + at.len);
+                    else paras[at.k] = t.slice(0, at.pos) + pt.text + t.slice(at.pos + at.len);
+                    added += pt.text.length - (pt.op === 'replace' ? at.len : 0);
+                    done.add(f);
+                    n++;
+                }
+                if (!n) return 0;
+                const used = new Set();
+                const patches = oldPatches.map((p) => {
+                    const f = [...done].find((x) => !used.has(x) && !p.force && same(p, x.patch));
+                    if (!f) return p;
+                    used.add(f);
+                    return { ...p, force: true };
+                });
+                nr = { ...r, parsed: { ...r.parsed, patches }, finalParas: paras, markedParas: null, patchStats: { ...r.patchStats, failed: failed.filter((f) => !done.has(f)), applied: (r.patchStats.applied || 0) + n, addedChars: (r.patchStats.addedChars || 0) + added } };
+            }
+            pushUndo(nr, r, '确认加进超字数的补丁');
+            E.results[i] = nr;
+            emit('layer-done', { index: i, result: nr });
+            return n;
+        }
+
         /** 没放进去的补丁不要了：从列表里清掉（正文不变） */
         function dropFailedPatches(i) {
             const r = E.results[i];
@@ -4941,9 +5074,20 @@ ${blocks}`;
             const r = E.results[i];
             if (!r || r.status !== 'done' || r.skipped) throw new Error('这一层还没有生成好');
             const parsed = { ...r.parsed };
-            if (typeof edit.title === 'string') parsed.title = edit.title.trim();
-            if (typeof edit.summary === 'string') parsed.summary = edit.summary.trim();
-            const nr = { ...r, parsed };
+            // 标题、摘要同时写回原始回复：之后「只重新输出 JSON」「采用某次输出」重新解析时不会变回 AI 原来写的
+            let raw = r.raw;
+            const putRaw = (tag, v) => {
+                if (typeof raw === 'string' && extractTag(raw, tag).closed) raw = replaceTag(raw, tag, v);
+            };
+            if (typeof edit.title === 'string' && edit.title.trim() !== parsed.title) {
+                parsed.title = edit.title.trim();
+                putRaw('bt', parsed.title);
+            }
+            if (typeof edit.summary === 'string' && edit.summary.trim() !== parsed.summary) {
+                parsed.summary = edit.summary.trim();
+                putRaw('摘要', parsed.summary);
+            }
+            const nr = { ...r, parsed, raw };
             if (typeof edit.body === 'string') {
                 const paras = edit.body.replace(/\r\n?/g, '\n').split('\n');
                 while (paras.length && !paras[paras.length - 1].trim()) paras.pop();
@@ -5196,12 +5340,19 @@ ${blocks}`;
             const st = replay(prefix);
             const conv = (s) => outText(s, st);
             let lastHeading = '';
-            return done.filter((i) => !E.results[i].skipped).map((i) => {
+            // opts.only：只要某一层的楼层（界面上看一层时用）。别的层只算标题（「续」要接着上一层的标题），正文不拼，
+            // 不然每次重画这一层都要把整本书所有楼层拼一遍，层数多了界面会卡
+            const only = Number.isInteger(opts.only) ? opts.only : null;
+            const out = [];
+            for (const i of done) {
                 const r = E.results[i];
+                if (r.skipped) continue;
+                if (only !== null && i !== only && (i > only || settings.titleMode !== 'original')) continue;
                 let heading = conv(formatHeading(E.layers[i], r.parsed.title, settings, E.stats.chapterUnit));
                 // 原文标题模式下，一章被切成几层时后面的层沿用这一章的标题，免得章号跳成层号
                 if (settings.titleMode === 'original' && !(E.layers[i].chapters || []).length && lastHeading) heading = lastHeading.replace(/（续）$/, '') + '（续）';
                 lastHeading = heading;
+                if (only !== null && i !== only) continue;
                 const parts = floorParts(i, r.finalParas);
                 const layout = floorTagLayout(r, parts.extras);
                 const floor = {
@@ -5221,8 +5372,9 @@ ${blocks}`;
                     const m = markedBody(i);
                     if (m && stripMarks(m) === floor.body && /\uE000/.test(m)) floor.mes = buildFloorText({ ...floor, body: marksToHtml(m, opts.highlight) }, settings);
                 }
-                return floor;
-            });
+                out.push(floor);
+            }
+            return out;
         }
 
         /**
@@ -5283,7 +5435,7 @@ ${blocks}`;
         /** 导出前的最后一步：主角称呼替换 + 用户的词语替换 */
         function outText(s, st) {
             const al = textAliases(st);
-            return applyWordReplace(applyAliases(s, al, aliasTargetOf(settings), al.length ? otherCharacterNames(st, al) : []), textReplaceRules(settings));
+            return applyWordReplace(applyAliases(s, al, aliasTargetOf(settings), al.length ? otherCharacterNames(st, al, protagonistOf(settings, st)) : []), textReplaceRules(settings));
         }
 
         /** 楼层正文的段落：章节标题行换成 <bt> 格式 */
@@ -5400,7 +5552,7 @@ ${blocks}`;
         function buildCardInfoRequest(opts = {}) {
             const st = finalState();
             const target = aliasTargetOf(settings);
-            const conv = (x) => applyAliases(x, textAliases(st), target, otherCharacterNames(st, textAliases(st)));
+            const conv = (x) => applyAliases(x, textAliases(st), target, otherCharacterNames(st, textAliases(st), protagonistOf(settings, st)));
             const sums = st.summaries.filter((x) => String(x.summary || '').trim()).map((x) => `- 第${x.layer + 1}层 ${conv(x.title)}：${conv(x.summary)}`).join('\n');
             const heroines = listHeroines().map(conv).join('、') || '（无）';
             const prompt = `你是资料整理助手。下面是一部小说已导入部分的分层摘要，主角在聊天里叫「${target}」。任务是给这部小说写角色卡信息，不是续写小说：不要接着故事往下写，不要写正文、对话。
@@ -5425,12 +5577,47 @@ ${sums}
             return E.cardInfo;
         }
 
+        /**
+         * 存进度时每层的「完整消息」（request）里把本层提示词那一大段换成一个记号：这段和 prompt 是同一份字，
+         * 存两遍会让进度文件大出三分之一（每层几万字），每次存进度都要多写这么多。读回来时再换回去。
+         */
+        const PROMPT_MARK = '\u0001NIM-PROMPT\u0001';
+        function packRequest(r) {
+            if (!r || r.requestPacked || typeof r.prompt !== 'string' || r.prompt.length < 200 || !Array.isArray(r.request)) return r;
+            if (r.request.some((m) => m && typeof m.content === 'string' && m.content.includes(PROMPT_MARK))) return r;
+            let hit = false;
+            const request = r.request.map((m) => {
+                const k = m && typeof m.content === 'string' ? m.content.indexOf(r.prompt) : -1;
+                if (k < 0) return m;
+                hit = true;
+                return { ...m, content: m.content.slice(0, k) + PROMPT_MARK + m.content.slice(k + r.prompt.length) };
+            });
+            return hit ? { ...r, request, requestPacked: true } : r;
+        }
+        function unpackRequest(r) {
+            if (!r || !r.requestPacked) return r;
+            const out = { ...r };
+            delete out.requestPacked;
+            if (Array.isArray(r.request) && typeof r.prompt === 'string') out.request = r.request.map((m) => (m && typeof m.content === 'string' && m.content.includes(PROMPT_MARK) ? { ...m, content: m.content.split(PROMPT_MARK).join(r.prompt) } : m));
+            return out;
+        }
+        /** 连同这层的撤销记录一起处理（撤销记录里各有各的 prompt、request） */
+        function mapWithUndo(r, fn) {
+            if (!r) return r;
+            let out = fn(r);
+            if (Array.isArray(r.undo) && r.undo.length) {
+                const undo = r.undo.map(fn);
+                if (undo.some((u, k) => u !== r.undo[k])) out = { ...out, undo };
+            }
+            return out;
+        }
+
         function serialize() {
             return {
                 version: VERSION,
                 settings,
                 layers: E.layers,
-                results: E.results,
+                results: E.results.map((r) => mapWithUndo(r, packRequest)),
                 stats: E.stats,
                 reviewing: E.reviewing,
                 cardInfo: E.cardInfo || null,
@@ -5441,7 +5628,7 @@ ${sums}
         function restore(data) {
             if (!data) return;
             E.layers = data.layers || [];
-            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : dropParaLabels(settleChangeMarks(r))));
+            E.results = (data.results || []).map((r) => (r && r.status === 'running' ? null : dropParaLabels(settleChangeMarks(mapWithUndo(r, unpackRequest)))));
             E.stats = data.stats || E.stats;
             E.reviewing = data.reviewing ?? null;
             E.cardInfo = data.cardInfo || null;
@@ -5903,26 +6090,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
              * 用户手动确认没对上的补丁：只放行「超过字数」的那些（锚点对不上的放行了也打不上去）。
              * k 是 patchStats.failed 里的下标，不传就全部放行。返回放行了几条。
              */
-            forcePatches(i, k) {
-                const r = E.results[i];
-                if (!r || r.status !== 'done' || !r.patchStats || r.patchStats.rewritten || !r.parsed) return 0;
-                const list = (r.patchStats.failed || []).filter((f, n) => (k === undefined || n === k) && /超过 \d+ 字/.test(f.reason));
-                let n = 0;
-                for (const f of list) {
-                    const same = (p) => p.pid === f.patch.pid && p.op === f.patch.op && p.anchor === f.patch.anchor && p.text === f.patch.text;
-                    const pt = (r.parsed.patches || []).find((p) => same(p) && !p.force);
-                    if (pt) {
-                        pt.force = true;
-                        n++;
-                    }
-                }
-                if (!n) return 0;
-                const ap = applyPatches(E.layers[i].paras, r.parsed.patches, { maxPatchChars: settings.maxPatchChars, nameForms: r.patchNames });
-                r.finalParas = ap.paras;
-                r.patchStats = { ...r.patchStats, applied: ap.applied, failed: ap.failed, addedChars: ap.addedChars, moved: ap.moved };
-                emit('layer-done', { index: i, result: r });
-                return n;
-            },
+            forcePatches,
             retryFailedPatches,
             dropFailedPatches,
             revertFix,
