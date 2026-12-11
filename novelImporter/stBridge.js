@@ -40,6 +40,31 @@
         return name;
     }
 
+    /**
+     * 酒馆里现在有哪些世界书（名字）。查不到返回 null。
+     * 一键导入存世界书是同名覆盖，导入前拿它看一眼会不会盖掉别的世界书。
+     */
+    async function listWorldbookNames() {
+        const c = ctx();
+        try {
+            const resp = await fetch('/api/settings/get', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({}) });
+            if (resp.ok) {
+                const data = await resp.json();
+                if (data && Array.isArray(data.world_names)) return data.world_names.map(String);
+            }
+        } catch (e) {
+            /* 换下面的办法 */
+        }
+        // 老一点的酒馆：世界书编辑器的下拉框里列着全部世界书
+        try {
+            const opts = root.document ? root.document.querySelectorAll('#world_editor_select option') : [];
+            if (opts.length) return [...opts].filter((o) => o.value !== '').map((o) => String(o.textContent || '').trim());
+        } catch (e) {
+            /* 查不到 */
+        }
+        return null;
+    }
+
     function findCharacterIndex(avatar) {
         const list = ctx().characters || [];
         return list.findIndex((ch) => ch && ch.avatar === avatar);
@@ -608,6 +633,8 @@
         if (await closeCurrentChat()) step('先关掉当前打开的聊天');
         step('保存世界书');
         await saveWorldbook(p.worldName, p.worldbook);
+        // 世界书一存好就告诉界面：这个名字的世界书从现在起是这本小说的，下次导入不用再问会不会盖掉别人的
+        if (p.onWorld) p.onWorld(p.worldName);
         let avatar = p.avatar;
         let avatarSet = false;
         let avatarError = '';
@@ -668,6 +695,7 @@
         saveWorldbook,
         listActiveWorldbooks,
         loadWorldbookEntries,
+        listWorldbookNames,
         createCharacter,
         updateCharacter,
         setCharacterAvatar,

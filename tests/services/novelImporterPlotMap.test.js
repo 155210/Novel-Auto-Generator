@@ -432,3 +432,50 @@ describe('老版本采用的指令补记、清空改写指令', () => {
         expect(PMx.layerPlan(r.plan, 1).resume).toBe(true);
     });
 });
+
+describe('剧情地图：AI 提议的层号和发出去的地图大小', () => {
+    it('层号超出这本书层数的改写点不收，接回超出范围的当成没写', () => {
+        const raw = JSON.stringify([
+            { 层: 2, 接回: 3, 改法: '甲' },
+            { 层: 9, 接回: 12, 改法: '乙' },
+            { 层: 3, 接回: 99, 改法: '丙' },
+            { 层: 3, 接回: 1, 改法: '丁' },
+        ]);
+        const list = M.parseSuggestResponse(raw, null, 5);
+        expect(list.map((x) => x.change)).toEqual(['甲', '丙', '丁']);
+        expect(list.dropped).toBe(1);
+        expect(list.map((x) => x.resume)).toEqual([2, null, null]);
+        // 不给层数时照旧全收
+        expect(M.parseSuggestResponse(raw).length).toBe(4);
+        const ov = M.parseOverallResponse(JSON.stringify({ 思路: '想法', 新设定: ['设定一'], 改写点: JSON.parse(raw) }), null, 5);
+        expect(ov.points.length).toBe(3);
+        expect(ov.points.dropped).toBe(1);
+    });
+
+    it('剧情地图太长时一级一级压到上限以内，短的不动', () => {
+        const layers = Array.from({ length: 400 }, (_, i) => ({ index: i }));
+        let plan = M.normalizePlan(null);
+        for (const l of layers) {
+            plan = M.setLayerPlan(plan, l.index, {
+                scan: { oneLine: `第${l.index}层发生的一句话概括`, summary: '这一层的详细摘要。'.repeat(30), toxic: l.index % 50 === 0 ? [{ rule: '雷点甲', who: '某人', evidence: '证据' }] : [], characters: [], relations: [] },
+            });
+        }
+        const full = M.mapLinesFit(layers, plan, 10000000);
+        expect(full.level).toBe(0);
+        const mixed = M.mapLinesFit(layers, plan, full.chars - 1);
+        expect(mixed.level).toBe(1);
+        expect(mixed.chars < full.chars).toBe(true);
+        expect(mixed.text).toContain('证据');
+        const brief = M.mapLinesFit(layers, plan, mixed.chars - 1);
+        expect(brief.level).toBe(2);
+        expect(brief.text).not.toContain('证据');
+        const cut = M.mapLinesFit(layers, plan, 6000);
+        expect(cut.level).toBe(3);
+        expect(cut.text.length <= 6000).toBe(true);
+        expect(cut.text.split('\n').length).toBe(400);
+        const prompt = M.buildOverallPrompt(layers, plan, { request: '改个设定', maxChars: brief.chars });
+        expect(prompt).toContain(brief.text);
+        expect(prompt.length < brief.chars + 3000).toBe(true);
+        expect(M.buildSuggestPrompt(layers, plan, { maxChars: brief.chars })).toContain(brief.text);
+    });
+});

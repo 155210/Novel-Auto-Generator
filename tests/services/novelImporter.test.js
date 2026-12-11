@@ -645,9 +645,26 @@ describe('运行引擎', () => {
         expect(r.patchStats.failed.length).toBe(1);
         expect(r.finalParas.join('\n')).not.toContain(long);
         expect(engine.forcePatches(0, 0)).toBe(1);
-        expect(r.patchStats.failed.length).toBe(0);
-        expect(r.finalParas.join('\n')).toContain(long);
+        const r2 = engine.results[0];
+        expect(r2.patchStats.failed.length).toBe(0);
+        expect(r2.finalParas.join('\n')).toContain(long);
         expect(engine.forcePatches(0)).toBe(0);
+        // 加进去是一步可以撤销的改动
+        expect(engine.undoLayer(0)).toBeTruthy();
+        expect(engine.results[0].finalParas.join('\n')).not.toContain(long);
+    });
+
+    it('手动改过正文以后再确认超字数补丁，改过的字还在', async () => {
+        const long = '补'.repeat(300);
+        const { engine } = makeEngine((layer) => (layer === 0 ? reply({ patches: `P2 | 你来了。” | +${long}` }) : normal(layer)), { maxPatchChars: 100 });
+        await engine.run();
+        const paras = engine.results[0].finalParas.slice();
+        paras[paras.length - 1] += '【手改的一句】';
+        engine.manualEditLayer(0, { body: paras.join('\n') });
+        expect(engine.forcePatches(0, 0)).toBe(1);
+        const text = engine.results[0].finalParas.join('\n');
+        expect(text).toContain('【手改的一句】');
+        expect(text).toContain(long);
     });
 
     it('模型回的思考记在这次请求上', async () => {
@@ -2768,5 +2785,168 @@ describe('搬柏宝绘的本聊天角色', () => {
         expect(chat[1].extra.bbiCharChanges.ops.map((o) => o.kind)).toEqual(['new', 'set']);
         expect(chat[2].extra.bbiCharChanges).toBeUndefined();
         expect([stats.charBase, stats.charFloors, stats.charOps]).toEqual([true, 1, 2]);
+    });
+});
+
+describe('1.7.3 检查出来的问题', () => {
+    const fill = (w) => `${w}。`.repeat(200);
+    const NOVEL = ['第一章 雨夜', '“你来了。”', '路长远推门而入。', fill('雨声'), '第二章 同行', '“走吧。”', '长安道人笑了笑。', fill('风声')].join('\n');
+    const ok = (layer) => reply({ title: `第${layer + 1}段`, summary: `摘要${layer + 1}`, wb: { 角色: { 某人: { 关键词: ['某人'], 内容: `内容${layer + 1}` } } } });
+    const make = (callModel, extra = {}) => {
+        const engine = C.createEngine({ settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 2, tablesEnabled: false, aliasReplaceBy: 'text', ...extra }, callModel });
+        engine.prepare(NOVEL);
+        return engine;
+    };
+
+    it('回复被截断、要的段没写：不当成完整的收下，重来一次', async () => {
+        let n = 0;
+        const engine = make(async (_m, info) => {
+            if (info.purpose) return ok(info.layer);
+            n++;
+            // 第一次：到了最大输出长度，<世界书> 没写出来
+            if (n === 1) return { text: ok(0).replace(/<世界书>[\s\S]*$/, ''), truncated: 'length' };
+            return ok(info.layer);
+        });
+        await engine.run();
+        const r = engine.results[0];
+        expect(r.status).toBe('done');
+        expect(r.attempts).toBe(2);
+        expect(r.calls[0].truncated).toBe('length');
+        expect(r.calls[0].problem).toContain('截断');
+        expect(Object.keys(engine.finalState().worldbook.角色 || {})).toContain('某人');
+    });
+
+    it('中转站从不发结束标记、模型又总是不写某一段：重试过后收下并提醒，不让这层失败', async () => {
+        let n = 0;
+        const engine = make(async (_m, info) => {
+            if (info.layer === 0) n++;
+            return { text: ok(info.layer).replace(/<世界书>[\s\S]*$/, ''), truncated: 'noend' };
+        });
+        await engine.run();
+        expect(n).toBe(3);
+        expect(engine.results[0].status).toBe('done');
+        expect(engine.results[0].warnings.join('；')).toContain('<世界书>');
+        // 接口明说到了最大输出长度的，试完还是缺就算失败
+        const e2 = make(async (_m, info) => ({ text: ok(info.layer).replace(/<世界书>[\s\S]*$/, ''), truncated: 'length' }));
+        await e2.run();
+        expect(e2.results[0].status).toBe('failed');
+        expect(e2.results[0].error).toContain('最大输出长度');
+    });
+
+    it('没说截断但要的段整块没有：收下，但要提醒', async () => {
+        const engine = make(async (_m, info) => (info.layer === 0 ? ok(0).replace(/<世界书>[\s\S]*$/, '') : ok(info.layer)));
+        await engine.run();
+        expect(engine.results[0].status).toBe('done');
+        expect(engine.results[0].warnings.join('；')).toContain('<世界书>');
+        expect((engine.results[1].warnings || []).join('；')).not.toContain('<世界书>');
+    });
+
+    it('<改写判定> 没写完就断了：算格式错误', () => {
+        const cut = reply({}).replace(/<改写判定>[\s\S]*$/, '<改写判定>{"触发": true, "规则": "某条');
+        const p = C.parseLayerResponse(cut, { sourceChars: 20 });
+        expect(p.ok).toBe(false);
+        expect(p.errors.join('；')).toContain('截断');
+    });
+
+    it('点停止时请求被掐断：这层回到没开始，不记成失败', async () => {
+        for (const [retries, stopAt] of [[0, 1], [2, 1], [2, 3]]) {
+            let n = 0;
+            const events = [];
+            const engine = C.createEngine({
+                settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries, tablesEnabled: false },
+                callModel: async () => {
+                    n++;
+                    if (n === stopAt) {
+                        engine.stop();
+                        throw new Error('请求超时或已停止');
+                    }
+                    return '格式不对的回复';
+                },
+                onEvent: (t) => t === 'layer-failed' && events.push(t),
+            });
+            engine.prepare(NOVEL);
+            await engine.run();
+            expect(events).toEqual([]);
+            expect(!!engine.results[0] && engine.results[0].status === 'failed').toBe(false);
+        }
+    });
+
+    it('修 JSON 格式时点停止：这层不算完成，坏的那块不会被悄悄丢掉', async () => {
+        let n = 0;
+        const engine = make(async () => {
+            n++;
+            if (n === 1) return reply({}).replace('<世界书>{}</世界书>', '<世界书>{"角色": 张三 ::: 不是 JSON }</世界书>');
+            engine.stop();
+            throw new Error('请求超时或已停止');
+        });
+        await engine.run();
+        expect(!!engine.results[0] && engine.results[0].status === 'done').toBe(false);
+    });
+
+    it('手动改的标题、摘要，「只重新输出 JSON」以后还在', async () => {
+        const engine = make(async (_m, info) => ok(info.layer));
+        await engine.run();
+        engine.manualEditLayer(0, { title: '我改的标题', summary: '我写的摘要' });
+        await engine.regenJson(0);
+        expect(engine.results[0].parsed.title).toBe('我改的标题');
+        expect(engine.results[0].parsed.summary).toBe('我写的摘要');
+    });
+
+    it('AI 认主角：名字里带「看、不、出、留」的字照样认，「看不出」这类回答不认', () => {
+        const hero = (name) => C.parseLayerResponse(reply({}).replace('<称呼></称呼>', `<称呼></称呼>\n<主角>${name}</主角>`), { sourceChars: 20 }).protagonist;
+        for (const name of ['楚留香', '岳不群', '出云', '林凡']) expect(hero(name)).toBe(name);
+        for (const name of ['看不出', '看不出来', '无', '不确定', '未知', '留空']) expect(hero(name) || '').toBe('');
+    });
+
+    it('表格单元格里的反斜杠换成全角，不会把后面的引号转义掉', () => {
+        expect(C.cleanCell('路径\\')).not.toContain('\\');
+        expect(C.cleanCell('a\\b')).toBe('a＼b');
+    });
+
+    it('很长的小说追加正文不会因为段落太多报错', () => {
+        const engine = C.createEngine({ settings: { layerChars: 200000, reviewMode: 'off', tablesEnabled: false, repeatParaLimit: 0 }, callModel: async () => reply({}) });
+        const lines = [];
+        for (let i = 0; i < 140000; i++) lines.push(`第${i}句话，凑一行不重复的字${i}。`);
+        engine.prepare(lines.join('\n'));
+        const before = engine.layers.length;
+        expect(() => engine.appendText(`${lines.join('\n')}\n第一千章 新的\n新加的一段正文，写了点东西。`)).not.toThrow();
+        expect(engine.layers.length >= before).toBe(true);
+    });
+
+    it('存进度时每层的完整消息不把提示词再存一遍，读回来是原样', async () => {
+        const engine = make(async (_m, info) => ok(info.layer));
+        await engine.run();
+        const r = engine.results[0];
+        expect(r.prompt.length > 200).toBe(true);
+        const full = JSON.stringify(r.request);
+        const saved = JSON.parse(JSON.stringify(engine.serialize()));
+        // 存下来的那份里提示词只出现一次（在 prompt 里），内存里的结果没被动过
+        expect(JSON.stringify(saved.results[0].request).length < full.length - r.prompt.length / 2).toBe(true);
+        expect(JSON.stringify(engine.results[0].request)).toBe(full);
+        const e2 = make(async (_m, info) => ok(info.layer));
+        e2.restore(saved);
+        expect(JSON.stringify(e2.results[0].request)).toBe(full);
+        expect(e2.results[0].requestPacked).toBeUndefined();
+    });
+
+    it('只要一层的楼层时和全部拼出来的那一层一样', async () => {
+        const engine = make(async (_m, info) => ok(info.layer), { titleMode: 'original' });
+        await engine.run();
+        const all = engine.renderFloors({ gaps: true });
+        for (const f of all) expect(engine.renderFloors({ gaps: true, only: f.layer })).toEqual([f]);
+        expect(engine.renderFloors({ gaps: true, only: 999 })).toEqual([]);
+    });
+
+    it('预设方案库不算进重放的签名：改了它不用重算', async () => {
+        const engine = make(async (_m, info) => ok(info.layer));
+        await engine.run();
+        const a = engine.finalState();
+        engine.settings.presetLibrary = [{ name: 'x', preset: { entries: [] } }];
+        expect(engine.finalState()).toBe(a);
+    });
+
+    it('自定义称呼默认是空的（空着用 {{user}}），不带作者自己的名字', () => {
+        expect(C.DEFAULT_SETTINGS.aliasTarget).toBe('');
+        expect(C.aliasTargetOf({ ...C.DEFAULT_SETTINGS, aliasMode: 'custom' })).toBe('{{user}}');
     });
 });

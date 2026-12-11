@@ -33,6 +33,8 @@
         mapPriceIn: 0,
         mapPriceOut: 0,
         mapVariants: 2,
+        // 「AI 提议改写点」「整体改写方案」发出去的剧情地图最多多少字，超过自动压成简版
+        mapPromptChars: 80000,
         mapToxic: '',
         mapTemplates: null,
         // 预设方案：存几套预设，按模型切换（[{name, preset}]，「插件默认」不存，随时能切回）
@@ -554,8 +556,13 @@
     function saveSettings() {
         try {
             localStorage.setItem(SETTINGS_KEY, JSON.stringify(State.settings));
+            Shared.settingsFailAt = 0;
         } catch (e) {
-            /* 存不了就算了 */
+            // 存不进去要说：不然刷新页面后接口、密钥、预设这些改动全没了。一直存不进去时每分钟最多提醒一次
+            if (Date.now() - (Shared.settingsFailAt || 0) > 60000) {
+                Shared.settingsFailAt = Date.now();
+                toast(`设置没存进去（${String((e && e.message) || e).slice(0, 60)}）。多半是浏览器的存储空间满了，刷新页面后这次改的设置会丢，可以先「导出配置」留底`, 'error');
+            }
         }
         hub.globalsChanged(ctx.id, State.settings);
         if (State.text || State.engine) saveProgress();
@@ -1417,6 +1424,7 @@ onmessage = async (e) => {
         State.lastThink = '';
         meta.usage = null;
         meta.think = '';
+        meta.truncated = '';
         const setUsage = (u) => (State.lastUsage = meta.usage = u);
         const setThink = (t) => (State.lastThink = meta.think = t);
         const timeout = Number(s.apiTimeout) || 300000;
@@ -1479,6 +1487,8 @@ onmessage = async (e) => {
             const text = msg.content || '';
             const th = msg.reasoning_content || msg.reasoning || msg.thinking || '';
             if (typeof th === 'string') setThink(th);
+            // 不是流式的回复没有「结束标记」一说，只看接口给的结束原因
+            meta.truncated = truncatedKind(data?.choices?.[0]?.finish_reason, true);
             if (onChunk) onChunk(text, text);
             return text;
         }
@@ -1487,6 +1497,7 @@ onmessage = async (e) => {
                 onDelta: onChunk,
                 onUsage: setUsage,
                 onThink: setThink,
+                onEnd: ({ finish, done }) => (meta.truncated = truncatedKind(finish, done)),
                 onTick: () => {
                     if (bg) return;
                     clearTimeout(timer);
@@ -1520,7 +1531,14 @@ onmessage = async (e) => {
      */
     const FINISH_GRACE = 5000;
 
-    async function readSSE(resp, { onDelta, onUsage, onTick, onThink }) {
+    async function readSSE(resp, { onDelta, onUsage, onTick, onThink, onEnd }) {
+        // 收完时告诉调用方是怎么结束的：finish 是接口给的结束原因（length = 到了最大输出长度被截断），
+        // done 是有没有见到 [DONE]。两个都没有就是连接半路关了，回复多半不全
+        let finishReason = '';
+        const end = (done) => {
+            if (onEnd) onEnd({ finish: finishReason, done });
+            return full;
+        };
         const reader = resp.body.getReader();
         const dec = new TextDecoder();
         let buf = '';
@@ -1566,7 +1584,7 @@ onmessage = async (e) => {
                 if (!t.startsWith('data:')) continue;
                 const d = t.slice(5).trim();
                 if (!d) continue;
-                if (d === '[DONE]') return full;
+                if (d === '[DONE]') return end(true);
                 let j;
                 try {
                     j = JSON.parse(d);
@@ -1576,7 +1594,10 @@ onmessage = async (e) => {
                 if (j.error) throw new Error(`流式错误：${j.error.message || JSON.stringify(j.error)}`);
                 if (j.usage && onUsage) onUsage(j.usage);
                 const dl = j.choices?.[0]?.delta || {};
-                if (j.choices?.[0]?.finish_reason) finished = true;
+                if (j.choices?.[0]?.finish_reason) {
+                    finished = true;
+                    finishReason = String(j.choices[0].finish_reason);
+                }
                 const r = dl.reasoning_content || dl.reasoning || dl.thinking || '';
                 if (r && typeof r === 'string') {
                     think += r;
@@ -1590,7 +1611,13 @@ onmessage = async (e) => {
                 }
             }
         }
-        return full;
+        return end(false);
+    }
+
+    /** 回复是不是被截断了：length = 到了最大输出长度；noend = 没有结束原因也没有 [DONE]，连接就关了 */
+    function truncatedKind(finish, done) {
+        if (/^(length|max_tokens|MAX_TOKENS)$/.test(String(finish || ''))) return 'length';
+        return !finish && !done ? 'noend' : '';
     }
 
     /** 实时输出框里显示的内容：有思考就先列思考，再列正文 */
@@ -1631,7 +1658,9 @@ onmessage = async (e) => {
                     if (State.lives.get(info.layer) === live) State.lives.delete(info.layer);
                 }
                 // 思考（reasoning_content）也交给引擎记在这次请求上，原始输出里能看到
-                return { text, usage: meta.usage, think: meta.think || '' };
+                // 回复被截断（到了最大输出长度，或者没等到结束标记连接就关了）也告诉引擎：缺东西时它会重来，不会当成完整的收下
+                if (meta.truncated) log(`第 ${info.layer + 1} 层的回复${meta.truncated === 'length' ? '到了最大输出长度，被截断了（可以调大「最大输出」，或者把每层字数调小）' : '没等到结束标记连接就关了，可能不完整'}`);
+                return { text, usage: meta.usage, think: meta.think || '', truncated: meta.truncated || '' };
             } catch (e) {
                 last = e;
                 if (!e.retryable || k >= maxRetry) {
@@ -1668,8 +1697,10 @@ onmessage = async (e) => {
     }
 
     /** 每本书存在自己的位置（book:书的编号），和别的书互不覆盖；书架卡片的信息（meta:编号）在同一次写入里一起存 */
+    let saveFailAt = 0;
+    /** 存成功返回 true。存不进去（浏览器空间满了之类）要让人看见：不然以为存好了，刷新页面进度就没了 */
     async function dbPut(value) {
-        if (ctx.dead) return; // 这本书已经从书架删掉了
+        if (ctx.dead) return false; // 这本书已经从书架删掉了
         try {
             const db = await sharedOpenDB();
             const meta = bookMeta();
@@ -1677,13 +1708,25 @@ onmessage = async (e) => {
                 const tx = db.transaction([STORE], 'readwrite');
                 tx.objectStore(STORE).put({ key: BOOK_PREFIX + ctx.id, value, time: Date.now() });
                 tx.objectStore(STORE).put({ key: META_PREFIX + ctx.id, value: meta, time: Date.now() });
+                // 从老版本搬过来的那一本：存成功了才算搬完（和这次写入同成同败），没存成下次打开页面再搬
+                if (ctx.legacy) tx.objectStore(STORE).put({ key: MIGRATED_KEY, value: true, time: Date.now() });
                 tx.oncomplete = res;
                 tx.onerror = () => rej(tx.error);
                 tx.onabort = () => rej(tx.error);
             });
             State.saved = true;
+            saveFailAt = 0;
+            return true;
         } catch (e) {
-            log(`保存进度失败：${e.message}`);
+            const msg = (e && e.message) || String(e);
+            State.saved = false;
+            log(`保存进度失败：${msg}`);
+            // 一直存不进去时每分钟最多提醒一次
+            if (Date.now() - saveFailAt > 60000) {
+                saveFailAt = Date.now();
+                toast(`《${baseName() || '小说'}》的进度没存进去（${String(msg).slice(0, 60)}）。多半是浏览器的存储空间满了，请先「导出任务进度」留底`, 'error');
+            }
+            return false;
         }
     }
 
@@ -1721,8 +1764,18 @@ onmessage = async (e) => {
             compareText: State.compareText,
             compareName: State.compareName,
             meta: State.meta,
-            engine: State.engine ? State.engine.serialize() : null,
+            engine: engineSnapshot(),
         };
+    }
+
+    /**
+     * 引擎的进度。引擎里那份设置只留跟着书走的部分：接口地址、密钥、模型、预设方案库这些共用的不跟着进度存，
+     * 也就不会出现在「导出任务进度」的文件里（这个文件常常要发给别人）
+     */
+    function engineSnapshot() {
+        if (!State.engine) return null;
+        const s = State.engine.serialize();
+        return { ...s, settings: bookSettingsOf(s.settings) };
     }
 
     let saveTimer = null;
@@ -1746,16 +1799,22 @@ onmessage = async (e) => {
     }
 
     /** 建好实例后读一次：先取设置，再把这本书存着的进度（连同它自己的设置）恢复出来 */
-    async function load() {
-        if (State.loaded) return;
-        State.loaded = true;
-        loadSettings();
-        const snap = await dbGet();
-        if (snap && (snap.text || snap.engine)) {
-            restoreSnapshot(snap);
-            State.saved = true;
-            log(`已恢复上次的任务：${State.fileName}`);
+    let loading = null;
+    /** 读只读一次；还在读的时候再调，等的是同一次（没读完就打开窗口、开始处理，会拿空设置盖掉这本书存着的） */
+    function load() {
+        if (!loading) {
+            loading = (async () => {
+                State.loaded = true;
+                loadSettings();
+                const snap = await dbGet();
+                if (snap && (snap.text || snap.engine)) {
+                    restoreSnapshot(snap);
+                    State.saved = true;
+                    log(`已恢复上次的任务：${State.fileName}`);
+                }
+            })();
         }
+        return loading;
     }
 
     function restoreSnapshot(snap) {
@@ -1784,7 +1843,8 @@ onmessage = async (e) => {
         State.compareName = snap.compareName || '';
         State.meta = { ...State.meta, ...(snap.meta || {}) };
         if (snap.engine) {
-            State.engine = makeEngine(snap.engine.settings);
+            // 进度里带着的接口、密钥、模型（老版本存的，或者别人导出的）不用：这些一律用现在设置里的
+            State.engine = makeEngine(bookSettingsOf(snap.engine.settings));
             State.engine.restore(snap.engine);
         } else State.engine = null;
     }
@@ -1896,8 +1956,11 @@ onmessage = async (e) => {
     /** 正在处理时不能把引擎换掉：旧的还在后台调 API 花钱，结果却没地方放 */
     function runningBlock(what) {
         // 排队等名额的时候也算：轮到了就要开跑，这时候不能把引擎换掉
-        if (!(State.engine && State.engine.running) && !State.queued) return false;
-        toast(`正在处理中，先点「停止」再${what}`, 'warning');
+        const e = State.engine;
+        // 单层的操作（按要求改、只重新输出 JSON）也算：它们回来时会把结果写进引擎，引擎换掉了就白花钱
+        const editing = !!(e && e.editing && e.editing.size);
+        if (!(e && e.running) && !State.queued && !editing) return false;
+        toast(editing && !(e && e.running) && !State.queued ? `第 ${[...e.editing].map((x) => x + 1).join('、')} 层正在单独修改，等改完（或点「停止」）再${what}` : `正在处理中，先点「停止」再${what}`, 'warning');
         return true;
     }
 
@@ -2099,6 +2162,25 @@ onmessage = async (e) => {
             box.textContent = text;
             box.hidden = false;
         };
+        // 存世界书是同名覆盖。酒馆里已经有这个名字的世界书、又不是这本小说上次导入的那本：先问清楚，
+        // 不然玩家自己建的同名世界书会被整本换掉，找不回来
+        if (State.meta.importedWorld !== out.worldName && typeof ST.listWorldbookNames === 'function') {
+            btn.disabled = true;
+            let names = null;
+            try {
+                names = await ST.listWorldbookNames();
+            } catch (e) {
+                names = null;
+            } finally {
+                btn.disabled = false;
+            }
+            if (names && names.includes(out.worldName)) {
+                if (!ask(`酒馆里已经有一本叫「${out.worldName}」的世界书，继续导入会把它整本换成这本小说的，原来的内容找不回来。\n\n它就是这本小说以前导入的，点「确定」；是别的世界书，点「取消」，把上面的「世界书名」改一下再导入。`)) {
+                    log(`没有导入：酒馆里已有同名世界书「${out.worldName}」，先改世界书名`);
+                    return;
+                }
+            }
+        }
         btn.disabled = true;
         btn.textContent = '导入中…';
         if (!State.meta.description && State.settings.apiEndpoint) {
@@ -2126,6 +2208,10 @@ onmessage = async (e) => {
                 },
                 onCard: (avatar) => {
                     State.meta.avatar = avatar;
+                    saveProgress();
+                },
+                onWorld: (name) => {
+                    State.meta.importedWorld = name;
                     saveProgress();
                 },
                 onProgress: (i, n) => setStatus(`重建表格 ${i}/${n}`),
@@ -2241,7 +2327,9 @@ onmessage = async (e) => {
     function exportConfig() {
         collectFields();
         const s = { ...State.settings };
+        // 密钥不进文件：配置文件常常要发给别人
         delete s.apiKey;
+        delete s.mapScanKey;
         // 配置不分小说，放进主文件夹下的「配置」文件夹
         saveExport(JSON.stringify(s, null, 2), '小说导入改写-配置.json', 'application/json', '配置');
     }
@@ -2249,13 +2337,41 @@ onmessage = async (e) => {
     async function importConfig(file) {
         try {
             const j = JSON.parse(await readFileText(file));
-            const key = State.settings.apiKey;
-            State.settings = { ...withDefaults(j), apiKey: j.apiKey || key };
+            // 选错文件（世界书、预设、任务进度都是 .json）不能照单全收：那样等于把所有设置恢复成默认
+            const d = defaultSettings();
+            const kind = (v) => (Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v);
+            const picked = {};
+            let known = 0;
+            if (j && typeof j === 'object' && !Array.isArray(j)) {
+                for (const k of Object.keys(j)) {
+                    if (!(k in d)) {
+                        // 老版本的消息链、已经做过的一次性转换的记号照旧收下，其余不认识的不要
+                        if (k === 'messageChain' || k === 'speakerRuleDropped') picked[k] = j[k];
+                        continue;
+                    }
+                    // 类型对不上的（比如该是列表的给了一段字）不要，用现在的
+                    if (d[k] !== null && d[k] !== undefined && kind(j[k]) !== kind(d[k])) continue;
+                    picked[k] = j[k];
+                    known += 1;
+                }
+            }
+            if (known < 5) throw new Error('这不是「导出配置」存下来的文件（世界书、预设、任务进度要到各自的地方导入）');
+            if (!ask('导入配置会把现在的设置（改写要求、预设、世界书分类、接口地址和模型等）换成文件里的，文件里没有的项保持现在的。确定吗？')) return;
+            // 密钥：文件里没带（导出时特意去掉的）就留着现在的
+            for (const k of ['apiKey', 'mapScanKey']) if (!picked[k]) delete picked[k];
+            // 主角原名这几项说的是某一本书：这本书已经填了的不动，免得拿别的书的主角名来换这本的正文
+            for (const k of NEW_BOOK_RESET) if (JSON.stringify(State.settings[k]) !== JSON.stringify(d[k])) delete picked[k];
+            const base = { ...State.settings };
+            // 老版本导出的配置：消息链要转成预设、旧默认改写要求里的那两行要删，这两步按文件里的内容重新做
+            if (picked.messageChain && !picked.preset) delete base.preset;
+            if (typeof picked.rewritePrompt === 'string' && !picked.speakerRuleDropped) delete base.speakerRuleDropped;
+            State.settings = withDefaults({ ...base, ...picked });
             saveSettings();
             fillFields();
             renderModelPickers();
             renderPreset();
             renderCategories();
+            fillMapFields();
             toast('配置已导入', 'success');
         } catch (e) {
             toast(`配置导入失败：${e.message}`, 'error');
@@ -2933,8 +3049,17 @@ onmessage = async (e) => {
             const p = C.parseSTPreset(JSON.parse(await readFileText(file)));
             State.settings.preset = { name: file.name.replace(/\.json$/i, ''), entries: p.entries, squash: p.squash };
             storePresetInLibrary(State.settings.preset);
-            if (p.params.temperature != null) State.settings.temperature = p.params.temperature;
-            if (p.params.maxTokens) State.settings.maxTokens = p.params.maxTokens;
+            // 预设里带的温度、最大输出是所有小说共用的设置：和现在的不一样时先问，不悄悄换掉
+            const changes = [];
+            if (p.params.temperature != null && Number(p.params.temperature) !== Number(State.settings.temperature)) changes.push(['temperature', p.params.temperature, `温度 ${State.settings.temperature} → ${p.params.temperature}`]);
+            if (p.params.maxTokens && Number(p.params.maxTokens) !== Number(State.settings.maxTokens)) changes.push(['maxTokens', p.params.maxTokens, `最大输出 ${State.settings.maxTokens || '不限'} → ${p.params.maxTokens}`]);
+            let paramNote = '';
+            if (changes.length) {
+                if (ask(`这个预设里带着采样参数：${changes.map((x) => x[2]).join('，')}。\n\n要一起换成预设里的吗？这两项所有小说共用。点「取消」只导入条目，参数保持现在的。`)) {
+                    for (const [k, v] of changes) State.settings[k] = v;
+                    paramNote = `参数已换成预设里的（${changes.map((x) => x[2]).join('，')}）`;
+                } else paramNote = '预设里带的温度、最大输出没有用，保持现在的';
+            }
             saveSettings();
             fillFields();
             renderModelPickers();
@@ -2946,6 +3071,7 @@ onmessage = async (e) => {
                 p.skipped ? `酒馆条目列表里没放的 ${p.skipped} 个条目不导入（酒馆里也不发送）` : '',
                 p.droppedMarkers ? `角色卡、世界书等占位 ${p.droppedMarkers} 个不导入` : '',
                 p.hadChatHistory ? '' : '预设里没有聊天记录，本层提示词放在了末尾',
+                paramNote,
             ].filter(Boolean);
             log(`预设 ${State.settings.preset.name}：${notes.join('；')}`);
             toast(notes.join('；'), 'success');
@@ -3273,6 +3399,19 @@ onmessage = async (e) => {
         $('nim-ce-name').focus({ preventScroll: true });
     }
 
+    /** 世界书条目的「分类 - 名字」拆开：按第一个「 - 」（两边带空格）拆，分类名、条目名里有连字符也不会拆错 */
+    function splitWbComment(comment) {
+        const s = String(comment || '');
+        const k = s.indexOf(' - ');
+        return k < 0 ? { cat: '', name: s } : { cat: s.slice(0, k), name: s.slice(k + 3) };
+    }
+
+    /** 输入框里的整数；空着或不是数字才用默认值（0 照用） */
+    function intOr(v, dflt) {
+        const n = parseInt(v, 10);
+        return Number.isFinite(n) ? n : dflt;
+    }
+
     function saveCatEdit() {
         const name = $('nim-ce-name').value.trim();
         if (!name) return toast('请输入分类名称', 'warning');
@@ -3288,8 +3427,9 @@ onmessage = async (e) => {
             keywordsExample: $('nim-ce-keywords').value,
             contentGuide: $('nim-ce-guide').value.trim() || `基于原文的${name}描述`,
             defaultPosition: parseInt($('nim-ce-pos').value, 10) || 0,
-            defaultDepth: parseInt($('nim-ce-depth').value, 10) || 4,
-            defaultOrder: parseInt($('nim-ce-order').value, 10) || 100,
+            // 填 0 是有意义的（深度 0、顺序 0），不能当成没填
+            defaultDepth: intOr($('nim-ce-depth').value, 4),
+            defaultOrder: intOr($('nim-ce-order').value, 100),
             autoIncrementOrder: $('nim-ce-inc').checked,
             constant: $('nim-ce-constant').checked,
         });
@@ -4559,7 +4699,8 @@ onmessage = async (e) => {
                     last = e;
                     if (e.retryable === false) throw e;
                 }
-                await sleep(2 ** k * 1500);
+                // 后面还要再试才等；最后一次失败了马上报出来，不白等几秒
+                if (k < 2) await sleep(2 ** k * 1500);
             } finally {
                 clearTimeout(timer);
                 if (signal) signal.removeEventListener('abort', onAbort);
@@ -4836,6 +4977,18 @@ onmessage = async (e) => {
 
     // --------- D4 AI 提议、D5/D8 新大纲 ---------
 
+    function mapPromptChars() {
+        return Math.max(2000, Math.floor(Number(State.settings.mapPromptChars)) || PM.MAP_PROMPT_CHARS);
+    }
+
+    /** 剧情地图太长、发出去的是压过的简版时，在日志里说一声 */
+    function noteMapFit(e, maxChars) {
+        const fit = PM.mapLinesFit(e.layers, State.plan, maxChars);
+        if (!fit.level) return;
+        const how = ['', '只有带雷点的层发详细内容，其余每层一句话', '每层只发一句话', '每层只发一句话，还截短了'][fit.level];
+        log(`剧情地图详细版有 ${fit.full} 字，超过了上限 ${maxChars} 字，这次${how}（共 ${fit.chars} 字）。上限在设置「剧情地图」里改`);
+    }
+
     async function suggestPoints() {
         const e = mapEngine();
         if (!e) return toast('先选一本小说', 'warning');
@@ -4848,11 +5001,14 @@ onmessage = async (e) => {
         setStatus('AI 正在通读剧情地图、找要改的地方…');
         try {
             const pref = (State.settings.mapToxic || '') + (State.settings.divergenceDirection ? `\n改写方向：${State.settings.divergenceDirection}` : '');
-            const prompt = PM.buildSuggestPrompt(e.layers, State.plan, { preference: pref, toxicRules: State.settings.divergenceRules, protagonist: mapHero(), judgeNotes: C.TOXIC_JUDGE_NOTES });
+            const maxChars = mapPromptChars();
+            noteMapFit(e, maxChars);
+            const prompt = PM.buildSuggestPrompt(e.layers, State.plan, { preference: pref, toxicRules: State.settings.divergenceRules, protagonist: mapHero(), judgeNotes: C.TOXIC_JUDGE_NOTES, maxChars });
             const res = await callSideAPI(prompt, { signal: mapUi.busyCtl.signal, maxTokens: sideMaxTokens(4000), messages: planMessages(prompt), onChunk: (_d, full, think) => mapLive('AI 提议改写点', liveText(full, think)) });
             mapLive('AI 提议改写点', res.text, false, true);
-            const list = PM.parseSuggestResponse(res.text, C.parseLooseJson);
-            State.plan = { ...State.plan, suggestions: list };
+            const list = PM.parseSuggestResponse(res.text, C.parseLooseJson, e.layers.length);
+            if (list.dropped) log(`AI 提的改写点里有 ${list.dropped} 条的层号超出了这本书的层数（一共 ${e.layers.length} 层），没有收`);
+            State.plan = { ...State.plan, suggestions: [...list] };
             savePlan();
             toast(list.length ? `AI 提了 ${list.length} 个改写点，在地图上方` : 'AI 觉得没有要改的', 'success');
         } catch (err) {
@@ -4889,10 +5045,14 @@ onmessage = async (e) => {
         const key = '整体改写方案';
         try {
             const prev = revise ? { idea: ov.idea, facts: ov.facts, points: ov.points || State.plan.suggestions } : null;
-            const prompt = PM.buildOverallPrompt(e.layers, State.plan, { request, protagonist: mapHero(), prev, feedback: rounds });
+            const maxChars = mapPromptChars();
+            noteMapFit(e, maxChars);
+            const prompt = PM.buildOverallPrompt(e.layers, State.plan, { request, protagonist: mapHero(), prev, feedback: rounds, maxChars });
             const res = await callSideAPI(prompt, { signal: mapUi.busyCtl.signal, maxTokens: sideMaxTokens(8000), messages: planMessages(prompt), onChunk: (_d, full, think) => mapLive(key, liveText(full, think)) });
             mapLive(key, res.text, false, true);
-            const r = PM.parseOverallResponse(res.text, C.parseLooseJson);
+            const r = PM.parseOverallResponse(res.text, C.parseLooseJson, e.layers.length);
+            if (r.points.dropped) log(`方案里有 ${r.points.dropped} 个改写点的层号超出了这本书的层数（一共 ${e.layers.length} 层），没有收`);
+            r.points = [...r.points];
             // 新设定没变就保持「已加进账本」；变了要重新加（加的时候会换掉旧的那几条）
             const sameFacts = ov && ov.applied && JSON.stringify(ov.facts) === JSON.stringify(r.facts);
             State.plan = {
@@ -4953,8 +5113,11 @@ onmessage = async (e) => {
     }
 
     function takeAllSuggestions() {
-        const list = State.plan.suggestions || [];
-        if (!list.length) return;
+        const all = State.plan.suggestions || [];
+        // 层号超出这本书层数的不采用（老版本留下的；采用了会写进一个不存在的层）
+        const total = mapEngine() ? mapEngine().layers.length : Infinity;
+        const list = all.filter((s) => s.layer < total);
+        if (!all.length) return;
         let first = null;
         for (const s of list) {
             const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
@@ -4964,7 +5127,7 @@ onmessage = async (e) => {
         State.plan = { ...State.plan, suggestions: [] };
         savePlan();
         renderMap();
-        toast(`${list.length} 条改写点都写进了各层的改写指令${replacedNote(first)}`, 'success');
+        toast(`${list.length} 条改写点都写进了各层的改写指令${all.length > list.length ? `（另有 ${all.length - list.length} 条层号超出范围，去掉了）` : ''}${replacedNote(first)}`, 'success');
     }
 
     /** 「按意见改方案」旁边显示填了几层意见 */
@@ -4979,6 +5142,12 @@ onmessage = async (e) => {
     function takeSuggestion(k) {
         const s = State.plan.suggestions[k];
         if (!s) return;
+        if (mapEngine() && s.layer >= mapEngine().layers.length) {
+            State.plan = { ...State.plan, suggestions: State.plan.suggestions.filter((_, j) => j !== k) };
+            savePlan();
+            renderMap();
+            return toast(`这条写的是第 ${s.layer + 1} 层，这本书没有这一层，已经去掉`, 'warning');
+        }
         const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
         State.plan = { ...r.plan, suggestions: r.plan.suggestions.filter((_, j) => j !== k) };
         savePlan();
@@ -5289,6 +5458,7 @@ onmessage = async (e) => {
            ${s('mapScanKey', '预扫描 API Key', 'password', '留空用主 API 的 Key')}
            </details>
            <div class="nim-grid">${s('mapConcurrency', '同时扫几层', 'number', '1 到 8', 'min="1" max="8"')}${s('mapPriceIn', '输入单价（每百万 token）', 'number', '', 'step="0.01"')}${s('mapPriceOut', '输出单价（每百万 token）', 'number', '', 'step="0.01"')}${s('mapVariants', '新大纲出几个方案', 'number', '1 到 3', 'min="1" max="3"')}</div>
+           ${s('mapPromptChars', '让 AI 通读全书时，剧情地图最多发多少字', 'number', '「AI 提议改写点」「整体改写方案」用。书太长、超过这个数时自动改发简版（只有带雷点的层详细，或每层一句话），免得超出模型上下文、请求直接失败。模型上下文大可以调高', 'min="2000" step="1000"')}
            ${s('mapToxic', '雷点清单（每行一条，扫描时找出来，AI 提议时照着改）', 'textarea', '留空用「触发剧情改写的情节」')}
            <div class="nim-row"><button id="nim-map-apply-toxic" class="nim-btn sm">把雷点加进剧情改写规则</button></div>
            ${s('mapTemplates', '改写指令模板（每行一条）', 'textarea')}`,
@@ -5736,7 +5906,7 @@ onmessage = async (e) => {
             api: s.apiEndpoint && s.apiModel ? `${s.apiModel} · 温度 ${s.temperature}` : '还没填接口地址和模型',
             preset: presetOn ? `${(s.preset && s.preset.name) || '插件默认'} · ${presetOn} 条开着` : '',
             rewrite: `${expand} · ${s.divergenceEnabled ? `改写规则 ${lines(s.divergenceRules)} 条` : '剧情改写没开'} · 审阅：${optText('rewrite', 'reviewMode')}`,
-            alias: `主角${s.protagonistName ? `「${s.protagonistName}」` : '让 AI 认'}换成${s.aliasMode === 'custom' ? `「${s.aliasTarget || ''}」` : s.aliasMode === 'persona' ? '当前用户名' : ' {{user}}'} · 标签 ${s.titleTag || '无'} / ${s.bodyTag || '无'}`,
+            alias: `主角${s.protagonistName ? `「${s.protagonistName}」` : '让 AI 认'}换成${s.aliasMode === 'custom' ? `「${s.aliasTarget || '{{user}}'}」` : s.aliasMode === 'persona' ? '当前用户名' : ' {{user}}'} · 标签 ${s.titleTag || '无'} / ${s.bodyTag || '无'}`,
             translate: `${s.translateMode === 'off' ? '不翻译' : s.translateMode === 'on' ? '总是翻译' : s.translateMode === 'full' ? '整层输出' : '外文自动翻译'} · 「${s.titleFormat || ''}」 · ${s.imageMode === 'off' ? '不带插图' : '带插图'}`,
             wb: s.worldbookEnabled ? `提取 ${cats} 类${s.plotSummaryEntries ? ' · 摘要做成剧情条目' : ''}${s.floorSummaryEnabled ? ' · 每层楼里也写摘要' : ''}` : '没开，不提取世界书',
             stwb: s.stWorldEnabled ? '开着：酒馆里开着的世界书会当作写作要求' : '没开',
@@ -5899,8 +6069,10 @@ onmessage = async (e) => {
             const emptyHtml = empties.length
                 ? `<div class="nim-alert warn"><b>${empties.length} 章没有正文</b>（清洗后只剩标题，多半被盗版站替换了），已从正文里去掉。点一章看它在原文里的样子。</div>` +
                   empties
-                      .filter((x) => !q || x.title.toLowerCase().includes(ql))
-                      .map((x, k) => `<button class="nim-hit warn" data-empty="${k}"><div class="nim-hit-where"><b>${esc(x.title)}</b>${x.layer !== null ? ` · 在第 ${x.layer + 1} 层附近` : ''}</div><div class="nim-hit-text">${x.after ? esc(x.after) : '（标题后面什么都没有）'}</div></button>`)
+                      // 编号用筛选之前的：点开时是按完整列表取的，搜过以后不能串到别的章
+                      .map((x, k) => ({ x, k }))
+                      .filter(({ x }) => !q || x.title.toLowerCase().includes(ql))
+                      .map(({ x, k }) => `<button class="nim-hit warn" data-empty="${k}"><div class="nim-hit-where"><b>${esc(x.title)}</b>${x.layer !== null ? ` · 在第 ${x.layer + 1} 层附近` : ''}</div><div class="nim-hit-text">${x.after ? esc(x.after) : '（标题后面什么都没有）'}</div></button>`)
                       .join('')
                 : '';
             box.innerHTML =
@@ -6711,7 +6883,7 @@ onmessage = async (e) => {
         if (r && r.status === 'done' && r.skipped) {
             pBody += '<div class="nim-alert">这层在剧情地图里标了「跳过」：没有调用 AI，也不出楼层。要处理的话去剧情地图取消跳过，再从这层重新处理。</div>';
         } else if (done) {
-            const floor = e.renderFloors({ gaps: true }).find((f) => f.layer === i);
+            const floor = e.renderFloors({ gaps: true, only: i })[0];
             const d = r.parsed.divergence;
             if (r.warnings && r.warnings.length) pBody += `<div class="nim-alert warn">${esc(r.warnings.join('；'))}</div>`;
             pBody += d.triggered || r.inDivergence ? `<div class="nim-alert warn"><b>这层在改写剧情</b>　${esc(d.rule)} ${esc(d.note)}${d.resume ? '（本层接回原文）' : ''}</div>` : '';
@@ -7011,7 +7183,7 @@ onmessage = async (e) => {
         if (allBtn)
             allBtn.onclick = () => {
                 const NAME = { layer: '正文请求', repair: '修 JSON 格式', json: '只重新输出 JSON', edit: '按意见只改几处', 'wb-merge': '合并世界书旧条目' };
-                const floor = r.status === 'done' ? e.renderFloors({ gaps: true }).find((f) => f.layer === i) : null;
+                const floor = r.status === 'done' ? e.renderFloors({ gaps: true, only: i })[0] : null;
                 const parts = [`第 ${i + 1} 层 · ${e.layers[i].chars} 字原文 · 状态：${r.status}${r.error ? `（${r.error}）` : ''}${r.warnings && r.warnings.length ? ` · 提示：${r.warnings.join('；')}` : ''}`];
                 if (floor) parts.push(`===== 楼层正文（${String(floor.mes || '').length} 字）=====\n${floor.mes}`);
                 (r.calls || []).forEach((c, k) => {
@@ -7103,9 +7275,14 @@ onmessage = async (e) => {
             b.onclick = () => {
                 if (e.running) return toast('正在处理中，先暂停再改', 'warning');
                 const v = b.dataset.forcePatch;
-                const n = e.forcePatches(i, v === 'all' ? undefined : Number(v));
-                if (!n) return toast('这条打不上去', 'warning');
-                log(`第 ${i + 1} 层：手动确认了 ${n} 条超字数的补丁，已加进楼层`);
+                let n;
+                try {
+                    n = e.forcePatches(i, v === 'all' ? undefined : Number(v));
+                } catch (err) {
+                    return toast(err.message, 'warning');
+                }
+                if (!n) return toast('这条打不上去（正文里找不到它要接的那句话，可能已经改掉了）', 'warning');
+                log(`第 ${i + 1} 层：手动确认了 ${n} 条超字数的补丁，已加进楼层（可以用「撤销」换回来）`);
                 toast(`已加进去 ${n} 条`, 'success');
                 saveProgress();
                 renderAll();
@@ -7414,7 +7591,7 @@ onmessage = async (e) => {
         const hit = (x) => !q || [x.comment, (x.key || []).join(' '), x.content].some((t) => String(t || '').includes(q));
         const groups = new Map();
         for (const x of entries.filter(hit)) {
-            const cat = String(x.comment || '').split(' - ')[0] || '其他';
+            const cat = splitWbComment(x.comment).cat || '其他';
             if (!groups.has(cat)) groups.set(cat, []);
             groups.get(cat).push(x);
         }
@@ -7435,7 +7612,7 @@ onmessage = async (e) => {
                         `<div class="nim-sub">${esc(cat)}（${list.length}）</div><ul class="nim-wb-list">` +
                         list
                             .map((x) => {
-                                const name = String(x.comment || '').replace(/^[^-]+ - /, '');
+                                const name = splitWbComment(x.comment).name;
                                 const fixed = fixedComments.has(x.comment);
                                 return `<li><details class="nim-fold"><summary><b>${esc(name)}</b> <span class="nim-muted">${fmtNum(String(x.content || '').length)} 字${x.constant ? ' · 常驻' : ''}${x.disable ? ' · 已关闭' : ''}</span></summary>${(x.key || []).length ? `<div class="nim-muted">关键词：${esc(x.key.join('、'))}</div>` : ''}<div class="nim-wb-content">${esc(String(x.content || ''))}</div>${fixed ? `<div class="nim-muted">${cat === '剧情' ? '剧情摘要条目，跟着每层摘要走' : '默认条目，在「默认条目」里改'}</div>` : `<div class="nim-row" style="flex-wrap:wrap"><button class="nim-btn sm" data-wbt-hist="1" data-cat="${esc(cat)}" data-name="${esc(name)}">修改 / 历史版本</button><button class="nim-btn sm" data-wbt-roll="1" data-cat="${esc(cat)}" data-name="${esc(name)}">重新生成</button><button class="nim-btn sm" data-wbt-cfg="1" data-cat="${esc(cat)}" data-name="${esc(name)}">单独设置</button><button class="nim-btn sm ghost" data-wbt-del="1" data-cat="${esc(cat)}" data-name="${esc(name)}">删除</button></div>`}</details></li>`;
                             })
@@ -9796,6 +9973,7 @@ button.nim-step:hover{background:var(--surface2);}
                 const e = State.engine;
                 $('nim-wr').hidden = true;
                 if (!e || e.running) return toast('正在处理中，先暂停再替换', 'warning');
+                if (e.editing && e.editing.size) return toast(`第 ${[...e.editing].map((x) => x + 1).join('、')} 层正在单独修改，等改完再替换`, 'warning');
                 if (!wrUi.total) return;
                 const part = C.REPLACE_SCOPES.filter((k) => wrUi.scope.has(k) && wrUi.hits.some((h) => h.where === k));
                 const whole = !wrUi.hits.some((h) => !wrUi.scope.has(h.where));
@@ -9929,8 +10107,8 @@ button.nim-step:hover{background:var(--surface2);}
     }
 
     async function open() {
+        await load();
         if ($('nim-modal')) return;
-        if (!State.loaded) await load();
         ensureStyle();
         const wrap = document.createElement('div');
         wrap.innerHTML = buildHtml();
@@ -10045,6 +10223,8 @@ button.nim-step:hover{background:var(--surface2);}
 
     const Hub = {
         instances: new Map(), // 书的编号 -> 实例（这次打开页面后进过或跑过的书）
+        opening: new Map(), // 书的编号 -> 正在建实例的那一次（同时再来要的拿同一个）
+        locks: new Map(), // 书的编号 -> 放掉这本书的跨页面锁
         ctxs: new Map(), // 书的编号 -> 建实例时给的 ctx（删书时在上面标 dead）
         metas: new Map(), // 书的编号 -> 书架卡片信息（存在数据库里的那份）
         shownId: null, // 现在显示在屏幕上的那本书
@@ -10118,8 +10298,35 @@ button.nim-step:hover{background:var(--surface2);}
             else if (m.t === 'have' && asks.has(m.n)) asks.get(m.n)(true);
         };
     }
-    function openElsewhere(id) {
-        if (!chan) return Promise.resolve(false);
+    // 优先用浏览器的跨页面锁：每个页面给自己打开着的书占一把锁，别的页面一查就知道，不靠等对方回话
+    // （对方页面在后台被浏览器压着、回话慢的时候，等 250 毫秒会等不到）。浏览器不支持时退回发消息问。
+    const locksApi = typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function' && typeof navigator.locks.query === 'function' ? navigator.locks : null;
+    const LOCK_PREFIX = 'novel-importer-book:';
+    function holdBookLock(id) {
+        if (!locksApi || Hub.locks.has(id)) return;
+        let release = null;
+        const held = new Promise((res) => (release = res));
+        Hub.locks.set(id, release);
+        // 拿不到（别的页面占着）就算了：不排队，免得那边关掉以后这边悄悄接手
+        Promise.resolve(locksApi.request(LOCK_PREFIX + id, { ifAvailable: true }, (lock) => (lock ? held : null))).catch(() => {});
+    }
+    function dropBookLock(id) {
+        const release = Hub.locks.get(id);
+        Hub.locks.delete(id);
+        if (release) release();
+    }
+    async function openElsewhere(id) {
+        if (locksApi) {
+            if (Hub.locks.has(id)) return false; // 锁在这个页面自己手里
+            try {
+                const q = await locksApi.query();
+                // 同一个网址下的页面要么都有锁、要么都没有，查到了就以它为准，不用再等对方回话
+                return (q.held || []).some((l) => l.name === LOCK_PREFIX + id);
+            } catch (e) {
+                /* 查不了就按下面的办法问 */
+            }
+        }
+        if (!chan) return false;
         return new Promise((res) => {
             const n = newBookId();
             const done = (v) => {
@@ -10220,6 +10427,7 @@ button.nim-step:hover{background:var(--surface2);}
         const inst = createInstance(ctx);
         Hub.instances.set(id, inst);
         Hub.ctxs.set(id, ctx);
+        holdBookLock(id);
         return inst;
     }
 
@@ -10245,7 +10453,9 @@ button.nim-step:hover{background:var(--surface2);}
             if (old && (old.text || old.engine)) {
                 const inst = makeInstance(newBookId(), { legacy: true });
                 await inst.load();
-                await inst.saveNow();
+                // 「搬完了」的记号和这本书是一起写进去的：没存成就不记，下次打开页面再搬，不会把老进度弄丢
+                if (!(await inst.saveNow())) console.warn('[NovelImporter] 老版本的进度这次没存成，下次打开页面再搬');
+                return;
             }
             await hubTx('readwrite', (os) => os.put({ key: MIGRATED_KEY, value: true, time: Date.now() }));
         } catch (e) {
@@ -10286,16 +10496,28 @@ button.nim-step:hover{background:var(--surface2);}
         if (inst) await inst.flushSave();
     }
 
+    /**
+     * 取一本书的实例，没有就建。同一本书同时来几次（连点两下「开始」）拿到的是同一个：
+     * 各建各的话，一本书会有两个引擎同时调接口、互相覆盖进度。给出去的实例都已经读完存着的进度。
+     */
     async function ensureInstance(id) {
-        let inst = Hub.instances.get(id);
-        if (inst) return inst;
-        if (await openElsewhere(id)) {
-            hToast('这本小说在另一个酒馆页面里打开着。两边各存各的会互相覆盖进度，请回那个页面操作，或者把那个页面关掉再来', 'warning');
-            return null;
+        const have = Hub.instances.get(id);
+        if (have) {
+            await have.load();
+            return have;
         }
-        inst = makeInstance(id);
-        await inst.load();
-        return inst;
+        if (Hub.opening.has(id)) return Hub.opening.get(id);
+        const p = (async () => {
+            if (await openElsewhere(id)) {
+                hToast('这本小说在另一个酒馆页面里打开着。两边各存各的会互相覆盖进度，请回那个页面操作，或者把那个页面关掉再来', 'warning');
+                return null;
+            }
+            const inst = Hub.instances.get(id) || makeInstance(id);
+            await inst.load();
+            return inst;
+        })().finally(() => Hub.opening.delete(id));
+        Hub.opening.set(id, p);
+        return p;
     }
 
     async function openBook(id) {
@@ -10454,21 +10676,27 @@ button.nim-step:hover{background:var(--surface2);}
         const inst = Hub.instances.get(id);
         const b = bookList().find((x) => x.id === id);
         if (inst && inst.isBusy()) return hToast('这本小说还有事在忙，先停下再删', 'warning');
+        // 这边没打开、别的页面里开着：那边可能正在跑，删了它下一次存进度又会写回来
+        if (!inst && (await openElsewhere(id))) return hToast('这本小说在另一个酒馆页面里打开着，请回那个页面删，或者把那个页面关掉再来', 'warning');
         if (!confirm(`从书架删掉《${(b && b.name) || '小说'}》？\n\n它的处理进度、世界书、表格、剧情地图都会删掉，不能恢复。需要留底的话先进去「导出任务进度」。已经导入酒馆的角色卡和聊天不受影响。`)) return;
         const ctx = Hub.ctxs.get(id);
         if (ctx) ctx.dead = true; // 之后它再想存进度也不会写回来
-        Hub.instances.delete(id);
-        Hub.ctxs.delete(id);
-        Hub.metas.delete(id);
-        if (Hub.lastBookId === id) Hub.lastBookId = null;
+        // 先从数据库里删，删成了书架上才拿掉：没删成的话书还在，不会出现「看着删了、刷新又回来」
         try {
             await hubTx('readwrite', (os) => {
                 os.delete(BOOK_PREFIX + id);
                 os.delete(META_PREFIX + id);
             });
         } catch (e) {
-            hToast(`删除失败：${e.message}`, 'error');
+            if (ctx) ctx.dead = false;
+            hToast(`删除失败：${(e && e.message) || e}`, 'error');
+            return;
         }
+        Hub.instances.delete(id);
+        Hub.ctxs.delete(id);
+        Hub.metas.delete(id);
+        dropBookLock(id);
+        if (Hub.lastBookId === id) Hub.lastBookId = null;
         renderShelf();
     }
 

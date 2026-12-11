@@ -7,6 +7,9 @@
  * 安装：把这个文件放到 SillyTavern/plugins/novel-export/index.mjs，
  *       config.yaml 里 enableServerPlugins: true，重启酒馆。
  * 只写 .json / .jsonl / .txt，文件夹名和文件名里的路径符号会被换掉，不会写到小说文件夹外面。
+ * 主文件夹是网页那边填的，所以这里再把一道关：不能选在酒馆自己的目录里、系统目录里，
+ * 路径里也不能有点开头的隐藏文件夹（~/.ssh、~/.config 这类）。不然任何能登录酒馆的页面脚本
+ * 都能借这个插件改写酒馆的数据文件（settings.json、别的用户的聊天和角色卡）。
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -25,13 +28,62 @@ function defaultRoot() {
     }
 }
 
-/** 主文件夹：支持 ~ 开头；只认绝对路径 */
+/** 路径里已经存在的那一段换成真实路径（解开软链接），还不存在的部分原样接在后面 */
+function realish(p) {
+    let cur = path.resolve(p);
+    const rest = [];
+    for (;;) {
+        try {
+            return path.join(fs.realpathSync(cur), ...rest);
+        } catch (e) {
+            const up = path.dirname(cur);
+            if (up === cur) return path.join(cur, ...rest);
+            rest.unshift(path.basename(cur));
+            cur = up;
+        }
+    }
+}
+
+const sameOrInside = (p, base) => {
+    const a = process.platform === 'win32' ? p.toLowerCase() : p;
+    const b = process.platform === 'win32' ? base.toLowerCase() : base;
+    return a === b || a.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+};
+
+/** 不让写的地方：酒馆自己的目录（程序和所有用户的数据）、系统目录 */
+function forbiddenBases() {
+    const list = [process.cwd()];
+    // 数据目录可以配到别处：酒馆启动后记在 globalThis.DATA_ROOT
+    if (typeof globalThis.DATA_ROOT === 'string' && globalThis.DATA_ROOT) list.push(globalThis.DATA_ROOT);
+    if (process.platform === 'win32') {
+        for (const k of ['SystemRoot', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData']) if (process.env[k]) list.push(process.env[k]);
+    } else {
+        list.push('/etc', '/bin', '/sbin', '/usr', '/lib', '/lib64', '/boot', '/dev', '/proc', '/sys', '/system', '/vendor');
+        // Termux 的程序目录（/data/data/com.termux/files/usr）
+        if (process.env.PREFIX) list.push(process.env.PREFIX);
+    }
+    return list.map((p) => realish(p));
+}
+
+/** 主文件夹：支持 ~ 开头；只认绝对路径；不能在酒馆目录、系统目录、隐藏文件夹里 */
 function resolveRoot(root) {
     let r = String(root || '').trim();
     if (!r) throw new Error('主文件夹没填');
     if (r === '~' || r.startsWith('~/')) r = path.join(os.homedir(), r.slice(1));
     if (!path.isAbsolute(r)) throw new Error(`主文件夹要写完整路径（以 / 或 ~/ 开头）：${r}`);
-    return path.resolve(r);
+    const abs = path.resolve(r);
+    const real = realish(abs);
+    for (const p of [abs, real]) {
+        // 家目录本身可以在隐藏路径下面（Termux 的家就在 /data/data/com.termux/files/home），只看家目录以下的部分
+        const home = [os.homedir(), realish(os.homedir())].find((h) => sameOrInside(p, h));
+        const tail = home ? p.slice(home.length) : p;
+        if (tail.split(/[\\/]+/).some((seg) => seg.startsWith('.') && seg !== '.' && seg !== '..')) throw new Error(`主文件夹不能放在点开头的隐藏文件夹里：${r}`);
+    }
+    if (real === path.parse(real).root) throw new Error('主文件夹不能是磁盘根目录，请选一个专门放导出文件的文件夹');
+    for (const base of forbiddenBases()) {
+        if (sameOrInside(real, base)) throw new Error(`主文件夹不能放在酒馆自己的目录或系统目录里：${r}（请选别的地方，比如 ~/小说导出）`);
+    }
+    return real;
 }
 
 /** 一段名字：去掉路径符号和系统不让用的字符，不能是 . 或 .. */
