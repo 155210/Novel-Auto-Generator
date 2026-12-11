@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.7.3';
+    const VERSION = '1.7.4';
 
     // ============================================
     // 默认配置
@@ -3247,7 +3247,60 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             return { ...msg, mes, swipes: [mes], swipe_id: 0, extra };
         });
         carryBbiCharacters(chat, oldChat, oldFloors, byLayer, useOrder, isFloor, stats);
+        carryCardProfile(chat, oldChat, isFloor, stats);
         return { chat, stats };
+    }
+
+    /**
+     * 记忆表格 v2「角色资料卡」里你手动设的东西：头像（柏宝绘画的或自己选的）、头像原图路径、置顶、分组标签、私人备注。
+     * 它们存在聊天头的 chat_metadata.memory_enhancement_v2_character_card 里，按人物主名记；重新导入是新建聊天，不搬就全没了。
+     * 状态快照、数值曲线、出场楼层不搬：那些是按楼层算出来的，正文改了应该由新聊天重新生成（v2 读到缺的键会自己补默认值）。
+     */
+    const V2_CARD_KEY = 'memory_enhancement_v2_character_card';
+    function carryCardProfile(chat, oldChat, isFloor, stats) {
+        stats.cardAvatars = 0;
+        stats.cardNotes = 0;
+        const head = chat[0] && !isFloor(chat[0]) && chat[0].chat_metadata ? chat[0] : null;
+        const oldHead = (oldChat || [])[0];
+        const old = oldHead && oldHead.chat_metadata && oldHead.chat_metadata[V2_CARD_KEY];
+        const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+        if (!head || !isObj(old)) return;
+        const cur = isObj(head.chat_metadata[V2_CARD_KEY]) ? head.chat_metadata[V2_CARD_KEY] : {};
+        const card = { ...cur };
+        const strMap = (key, ok) => {
+            const out = { ...(isObj(cur[key]) ? cur[key] : {}) };
+            let n = 0;
+            for (const [name, v] of Object.entries(isObj(old[key]) ? old[key] : {})) {
+                if (typeof v !== 'string' || !v || out[name] || !ok(v, name)) continue;
+                out[name] = v;
+                n++;
+            }
+            if (Object.keys(out).length) card[key] = out;
+            return n;
+        };
+        stats.cardAvatars = strMap('avatars', (v) => /^data:image\//.test(v));
+        // 原图路径只跟着有头像的人走
+        strMap('avatarFull', (v, name) => v.startsWith('/user/images/') && !!(card.avatars && card.avatars[name]));
+        stats.cardNotes += strMap('notes', () => true);
+        if (isObj(old.tags)) {
+            const tags = { ...(isObj(cur.tags) ? cur.tags : {}) };
+            for (const [name, t] of Object.entries(old.tags)) {
+                const list = (Array.isArray(t) ? t : []).filter((x) => typeof x === 'string' && x);
+                if (!list.length) continue;
+                const before = Array.isArray(tags[name]) ? tags[name] : [];
+                tags[name] = [...new Set([...before, ...list])];
+                if (tags[name].length > before.length) stats.cardNotes++;
+            }
+            if (Object.keys(tags).length) card.tags = tags;
+        }
+        if (Array.isArray(old.pins)) {
+            const before = Array.isArray(cur.pins) ? cur.pins : [];
+            const pins = [...new Set([...before, ...old.pins.filter((x) => typeof x === 'string' && x)])];
+            if (pins.length) card.pins = pins;
+            stats.cardNotes += pins.length - before.length;
+        }
+        if (!stats.cardAvatars && !stats.cardNotes) return;
+        head.chat_metadata = { ...head.chat_metadata, [V2_CARD_KEY]: card };
     }
 
     /**

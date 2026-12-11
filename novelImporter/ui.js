@@ -2546,7 +2546,8 @@ onmessage = async (e) => {
             const out = buildOutputs();
             const r = C.carryBbiImages(out.chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false });
             const st = r.stats;
-            carryInfo(st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图`);
+            const cardNote = st.cardAvatars || st.cardNotes ? `记忆表格 v2 资料卡的 ${st.cardAvatars} 个人物头像${st.cardNotes ? `、${st.cardNotes} 项置顶/标签/备注` : ''}也会搬过去。` : '';
+            carryInfo((st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图。`) + cardNote);
             Carry.lastStats = st;
             const vb = $('nim-carry-view');
             if (vb) {
@@ -2607,6 +2608,7 @@ onmessage = async (e) => {
         const r = C.carryBbiImages(chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false });
         const st = r.stats;
         if (st.charBase || st.charOps) log(`从「${Carry.label}」搬了柏宝绘的本聊天角色：${st.charBase ? '手动角色库' : ''}${st.charBase && st.charOps ? '，' : ''}${st.charOps ? `${st.charFloors} 层楼里的 ${st.charOps} 条建档/外貌变化` : ''}`);
+        if (st.cardAvatars || st.cardNotes) log(`从「${Carry.label}」搬了记忆表格 v2 资料卡的 ${st.cardAvatars} 个人物头像${st.cardNotes ? `、${st.cardNotes} 项置顶/标签/备注` : ''}（按人物名对应，改了名的要重新选）`);
         log(st.tags ? `从「${Carry.label}」搬了 ${st.layers} 层、${st.images} 张柏宝绘插图：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上没搬` : ''}` : `「${Carry.label}」里没有能对上的柏宝绘插图`);
         return r.chat;
     }
@@ -8754,7 +8756,7 @@ onmessage = async (e) => {
       </div></div>
       <details class="nim-card nim-carry-card" id="nim-carry"><summary><div class="nim-card-head"><div class="nim-card-title">把旧聊天里柏宝绘的图搬过来</div><div class="nim-card-desc" id="nim-carry-badge">没开。改了剧情重新导入时用</div></div><span class="nim-chev"></span></summary>
         <div class="nim-card-body">
-          <div class="nim-muted">改了剧情重新导入时，把旧聊天里柏宝绘画的图搬到新聊天：没改过的段落原样放回去，改过的段落按这一层里的大概位置放。图片文件不动，旧聊天也不动。</div>
+          <div class="nim-muted">改了剧情重新导入时，把旧聊天里柏宝绘画的图搬到新聊天（记忆表格 v2 资料卡里的人物头像、置顶、标签、备注也一起搬）：没改过的段落原样放回去，改过的段落按这一层里的大概位置放。图片文件不动，旧聊天也不动。</div>
           <div class="nim-field"><label>旧角色卡</label><select id="nim-carry-char" class="nim-input"></select></div>
           <div class="nim-field"><label>旧聊天</label><select id="nim-carry-chat" class="nim-input"></select></div>
           <label class="nim-check"><input type="checkbox" id="nim-carry-changed" checked><span class="nim-switch"></span><span>改过的段落也按大概位置搬<span class="nim-hint">不勾就只搬能对上原段落的图，改过的地方之后自己重画</span></span></label>

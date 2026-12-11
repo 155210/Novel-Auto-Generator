@@ -2660,7 +2660,7 @@ describe('从旧聊天搬柏宝绘插图', () => {
         expect(st[C.bbiHash(tagA)]).toEqual([entry('/user/images/a.png', 0)]);
         expect(st[C.bbiHash(book)]).toEqual([entry('/user/images/book2.png', 1)]);
         expect(st[C.bbiHash(tagB)]).toEqual([entry('/user/images/b.png', 2)]);
-        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false });
+        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false, cardAvatars: 0, cardNotes: 0 });
         expect(m.extra.novel_importer.layer).toBe(0);
     });
 
@@ -2785,6 +2785,57 @@ describe('搬柏宝绘的本聊天角色', () => {
         expect(chat[1].extra.bbiCharChanges.ops.map((o) => o.kind)).toEqual(['new', 'set']);
         expect(chat[2].extra.bbiCharChanges).toBeUndefined();
         expect([stats.charBase, stats.charFloors, stats.charOps]).toEqual([true, 1, 2]);
+    });
+});
+
+describe('搬记忆表格 v2 资料卡的头像', () => {
+    const KEY = 'memory_enhancement_v2_character_card';
+    const PIC = 'data:image/jpeg;base64,AAAA';
+    it('头像、原图路径、置顶、标签、备注搬到新聊天头；按楼层算出来的状态不搬', () => {
+        const oldChat = [
+            {
+                chat_metadata: {
+                    [KEY]: {
+                        avatars: { 春町: PIC, 冬岛: PIC, 坏的: 'http://x/y.png' },
+                        avatarFull: { 春町: '/user/images/柏宝绘_春町/a.png', 没头像的: '/user/images/x.png', 冬岛: 'http://外面的' },
+                        notes: { 春町: '喜欢喝茶' },
+                        tags: { 春町: ['同学', '同学'], 空的: [] },
+                        pins: ['春町'],
+                        status: { 春町: { 好感: 50 } },
+                        history: { 春町: { 好感: [{ f: 1, v: 50 }] } },
+                        appear: { 春町: { first: 1, last: 3, count: 3, recent: [1, 2, 3] } },
+                        version: 1,
+                    },
+                },
+            },
+            { name: 'x', is_user: false, mes: 'a', swipe_id: 0, extra: { novel_importer: { layer: 0 } } },
+        ];
+        const fresh = C.buildChatArray([{ layer: 0, mes: '改过的正文' }]);
+        const { chat, stats } = C.carryBbiImages(fresh, oldChat);
+        const card = chat[0].chat_metadata[KEY];
+        expect(card.avatars).toEqual({ 春町: PIC, 冬岛: PIC });
+        expect(card.avatarFull).toEqual({ 春町: '/user/images/柏宝绘_春町/a.png' });
+        expect(card.notes).toEqual({ 春町: '喜欢喝茶' });
+        expect(card.tags).toEqual({ 春町: ['同学'] });
+        expect(card.pins).toEqual(['春町']);
+        expect(card.status).toBeUndefined();
+        expect(card.history).toBeUndefined();
+        expect(card.appear).toBeUndefined();
+        expect([stats.cardAvatars, stats.cardNotes]).toEqual([2, 3]);
+        // 旧聊天那份没被改
+        expect(Object.keys(oldChat[0].chat_metadata[KEY].avatars).length).toBe(3);
+    });
+
+    it('旧聊天没有资料卡数据时新聊天头不多出这一项；新聊天已有的头像不被盖掉', () => {
+        const floor = { name: 'x', is_user: false, mes: 'a', swipe_id: 0, extra: { novel_importer: { layer: 0 } } };
+        const a = C.carryBbiImages(C.buildChatArray([{ layer: 0, mes: 'a' }]), [{ chat_metadata: {} }, floor]);
+        expect(KEY in a.chat[0].chat_metadata).toBe(false);
+        expect([a.stats.cardAvatars, a.stats.cardNotes]).toEqual([0, 0]);
+        const fresh = C.buildChatArray([{ layer: 0, mes: 'a' }]);
+        fresh[0].chat_metadata[KEY] = { avatars: { 春町: 'data:image/png;base64,NEW' } };
+        const b = C.carryBbiImages(fresh, [{ chat_metadata: { [KEY]: { avatars: { 春町: PIC, 夏川: PIC } } } }, floor]);
+        expect(b.chat[0].chat_metadata[KEY].avatars).toEqual({ 春町: 'data:image/png;base64,NEW', 夏川: PIC });
+        expect(b.stats.cardAvatars).toBe(1);
     });
 });
 
