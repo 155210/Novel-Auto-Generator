@@ -2660,7 +2660,7 @@ describe('从旧聊天搬柏宝绘插图', () => {
         expect(st[C.bbiHash(tagA)]).toEqual([entry('/user/images/a.png', 0)]);
         expect(st[C.bbiHash(book)]).toEqual([entry('/user/images/book2.png', 1)]);
         expect(st[C.bbiHash(tagB)]).toEqual([entry('/user/images/b.png', 2)]);
-        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false });
+        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false, cardAvatars: 0, cardNotes: 0 });
         expect(m.extra.novel_importer.layer).toBe(0);
     });
 
@@ -2785,6 +2785,104 @@ describe('搬柏宝绘的本聊天角色', () => {
         expect(chat[1].extra.bbiCharChanges.ops.map((o) => o.kind)).toEqual(['new', 'set']);
         expect(chat[2].extra.bbiCharChanges).toBeUndefined();
         expect([stats.charBase, stats.charFloors, stats.charOps]).toEqual([true, 1, 2]);
+    });
+});
+
+describe('搬记忆表格 v2 资料卡的头像', () => {
+    const KEY = 'memory_enhancement_v2_character_card';
+    const PIC = 'data:image/jpeg;base64,AAAA';
+    it('头像、原图路径、置顶、标签、备注搬到新聊天头；按楼层算出来的状态不搬', () => {
+        const oldChat = [
+            {
+                chat_metadata: {
+                    [KEY]: {
+                        avatars: { 春町: PIC, 冬岛: PIC, 坏的: 'http://x/y.png' },
+                        avatarFull: { 春町: '/user/images/柏宝绘_春町/a.png', 没头像的: '/user/images/x.png', 冬岛: 'http://外面的' },
+                        notes: { 春町: '喜欢喝茶' },
+                        tags: { 春町: ['同学', '同学'], 空的: [] },
+                        pins: ['春町'],
+                        status: { 春町: { 好感: 50 } },
+                        history: { 春町: { 好感: [{ f: 1, v: 50 }] } },
+                        appear: { 春町: { first: 1, last: 3, count: 3, recent: [1, 2, 3] } },
+                        version: 1,
+                    },
+                },
+            },
+            { name: 'x', is_user: false, mes: 'a', swipe_id: 0, extra: { novel_importer: { layer: 0 } } },
+        ];
+        const fresh = C.buildChatArray([{ layer: 0, mes: '改过的正文' }]);
+        const { chat, stats } = C.carryBbiImages(fresh, oldChat);
+        const card = chat[0].chat_metadata[KEY];
+        expect(card.avatars).toEqual({ 春町: PIC, 冬岛: PIC });
+        expect(card.avatarFull).toEqual({ 春町: '/user/images/柏宝绘_春町/a.png' });
+        expect(card.notes).toEqual({ 春町: '喜欢喝茶' });
+        expect(card.tags).toEqual({ 春町: ['同学'] });
+        expect(card.pins).toEqual(['春町']);
+        expect(card.status).toBeUndefined();
+        expect(card.history).toBeUndefined();
+        expect(card.appear).toBeUndefined();
+        expect([stats.cardAvatars, stats.cardNotes]).toEqual([2, 3]);
+        // 旧聊天那份没被改
+        expect(Object.keys(oldChat[0].chat_metadata[KEY].avatars).length).toBe(3);
+    });
+
+    it('旧聊天没有资料卡数据时新聊天头不多出这一项；新聊天已有的头像不被盖掉', () => {
+        const floor = { name: 'x', is_user: false, mes: 'a', swipe_id: 0, extra: { novel_importer: { layer: 0 } } };
+        const a = C.carryBbiImages(C.buildChatArray([{ layer: 0, mes: 'a' }]), [{ chat_metadata: {} }, floor]);
+        expect(KEY in a.chat[0].chat_metadata).toBe(false);
+        expect([a.stats.cardAvatars, a.stats.cardNotes]).toEqual([0, 0]);
+        const fresh = C.buildChatArray([{ layer: 0, mes: 'a' }]);
+        fresh[0].chat_metadata[KEY] = { avatars: { 春町: 'data:image/png;base64,NEW' } };
+        const b = C.carryBbiImages(fresh, [{ chat_metadata: { [KEY]: { avatars: { 春町: PIC, 夏川: PIC } } } }, floor]);
+        expect(b.chat[0].chat_metadata[KEY].avatars).toEqual({ 春町: 'data:image/png;base64,NEW', 夏川: PIC });
+        expect(b.stats.cardAvatars).toBe(1);
+    });
+});
+
+describe('按要求改的记录', () => {
+    it('每次改了哪些段、从什么改成什么记在这层上；撤销后记录跟着回去', async () => {
+        const fill = (w) => `${w}。`.repeat(200);
+        const NOVEL = ['第一章 雨夜', '“你来了。”', '路长远推门而入。', fill('雨声'), '第二章 同行', '“走吧。”', '长安道人笑了笑。', fill('风声')].join('\n');
+        let editReply = '<修改>\n[E1] 替换：改好的第一段。\n[E2] 后面插入：新加的一段。\n[E3] 删除\n[E99] 删除\n</修改>';
+        const engine = C.createEngine({
+            settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 1, tablesEnabled: false, aliasReplaceBy: 'text' },
+            callModel: async (messages, info) => (info.purpose === 'edit' ? editReply : reply({ title: `第${info.layer + 1}段`, patches: info.layer === 0 ? 'P2 | 你来了。” | +裘月寒抬眸道。' : '' })),
+        });
+        engine.prepare(NOVEL);
+        await engine.run();
+        const before = engine.results[0].finalParas.slice();
+        expect(engine.results[0].edits).toBeUndefined();
+        await engine.editLayer(0, '第一段改一下');
+        const r = engine.results[0];
+        expect(r.edits.length).toBe(1);
+        expect(r.edits[0].feedback).toBe('第一段改一下');
+        expect(r.edits[0].changes).toEqual([
+            { op: 'replace', n: 1, before: [before[0]], after: ['改好的第一段。'] },
+            { op: 'after', n: 2, before: [], after: ['新加的一段。'], near: before[1] },
+            { op: 'delete', n: 3, before: [before[2]], after: [] },
+        ]);
+        // 再改一次：接在后面
+        editReply = '<修改>\n[E1] 替换：第二次改的第一段。\n</修改>';
+        await engine.editLayer(0, '再改');
+        expect(engine.results[0].edits.map((x) => x.feedback)).toEqual(['第一段改一下', '再改']);
+        expect(engine.results[0].edits[1].changes[0].before).toEqual(['改好的第一段。']);
+        // 存进度再读回来还在
+        const e2 = C.createEngine({ settings: { layerChars: 500, tablesEnabled: false }, callModel: async () => '' });
+        e2.restore(JSON.parse(JSON.stringify(engine.serialize())));
+        expect(e2.results[0].edits.length).toBe(2);
+        // 撤销一步，记录也回到上一步
+        engine.undoLayer(0);
+        expect(engine.results[0].edits.length).toBe(1);
+        engine.undoLayer(0);
+        expect(engine.results[0].edits).toBeUndefined();
+    });
+
+    it('describeEditOps：和原来一样的替换不算改动', () => {
+        const ops = C.parseEditResponse('<修改>\n[E1] 替换：甲\n[E2] 替换：改了\n[E0] 后面插入：最前面\n</修改>').ops;
+        expect(C.describeEditOps(['甲', '乙'], ops)).toEqual([
+            { op: 'replace', n: 2, before: ['乙'], after: ['改了'] },
+            { op: 'after', n: 0, before: [], after: ['最前面'], near: '' },
+        ]);
     });
 });
 

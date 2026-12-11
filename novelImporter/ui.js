@@ -2546,7 +2546,8 @@ onmessage = async (e) => {
             const out = buildOutputs();
             const r = C.carryBbiImages(out.chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false });
             const st = r.stats;
-            carryInfo(st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图`);
+            const cardNote = st.cardAvatars || st.cardNotes ? `记忆表格 v2 资料卡的 ${st.cardAvatars} 个人物头像${st.cardNotes ? `、${st.cardNotes} 项置顶/标签/备注` : ''}也会搬过去。` : '';
+            carryInfo((st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图。`) + cardNote);
             Carry.lastStats = st;
             const vb = $('nim-carry-view');
             if (vb) {
@@ -2607,6 +2608,7 @@ onmessage = async (e) => {
         const r = C.carryBbiImages(chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false });
         const st = r.stats;
         if (st.charBase || st.charOps) log(`从「${Carry.label}」搬了柏宝绘的本聊天角色：${st.charBase ? '手动角色库' : ''}${st.charBase && st.charOps ? '，' : ''}${st.charOps ? `${st.charFloors} 层楼里的 ${st.charOps} 条建档/外貌变化` : ''}`);
+        if (st.cardAvatars || st.cardNotes) log(`从「${Carry.label}」搬了记忆表格 v2 资料卡的 ${st.cardAvatars} 个人物头像${st.cardNotes ? `、${st.cardNotes} 项置顶/标签/备注` : ''}（按人物名对应，改了名的要重新选）`);
         log(st.tags ? `从「${Carry.label}」搬了 ${st.layers} 层、${st.images} 张柏宝绘插图：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.dropped ? `，${st.dropped} 个对不上没搬` : ''}` : `「${Carry.label}」里没有能对上的柏宝绘插图`);
         return r.chat;
     }
@@ -6896,7 +6898,24 @@ onmessage = async (e) => {
             // 对照原文的校对改动单独列，能一条条撤销
             const fixes = allPatches.map((x, k) => ({ x, k })).filter(({ x }) => x.fix && !failedSet.has(x) && !(failedPids.has(x.pid) && failed.some((f) => f.patch && f.patch.anchor === x.anchor && f.patch.text === x.text)));
             const patches = allPatches.filter((x) => !x.fix && !failedPids.has(x.pid));
-            nChanges = patches.length + failed.length + fixes.length;
+            // 「按要求改」改过的地方：每次改了哪些段、从什么改成什么（最近的一次在最上面）
+            const edits = (r.edits || []).filter((x) => x && Array.isArray(x.changes) && x.changes.length);
+            const nEdits = edits.reduce((n, x) => n + x.changes.length, 0);
+            nChanges = patches.length + failed.length + fixes.length + nEdits;
+            if (edits.length) {
+                const cut = (t, n = 60) => (String(t || '').length > n ? `${String(t).slice(0, n)}…` : String(t || ''));
+                const one = (c) => {
+                    const where =
+                        c.op === 'replace' ? `第 ${c.n} 段改成` : c.op === 'delete' ? `第 ${c.n} 段删掉了` : c.n === 0 ? '在最前面加了' : `在「${esc(cut(c.near, 40))}」${c.op === 'before' ? '前面' : '后面'}加了`;
+                    const was = c.before.length ? `<div class="nim-chg-where">原来：<span class="nim-fix-old">${esc(c.before.join('\n'))}</span></div>` : '';
+                    return `<div class="nim-chg"><div class="nim-chg-where">${where}</div>${was}${c.after.length ? `<div class="nim-chg-text">${esc(c.after.join('\n'))}</div>` : ''}</div>`;
+                };
+                pChanges += `<div class="nim-sub">按要求改的 ${nEdits} 处<span class="nim-muted">　共改了 ${edits.length} 次，最近的在最上面</span></div><div class="nim-muted">段号是改的那一次正文里的段号。划掉的是改之前的，下面是改成的。</div>${edits
+                    .slice()
+                    .reverse()
+                    .map((x, k) => `<div class="nim-muted nim-mt">${k === 0 ? '最近一次' : `倒数第 ${k + 1} 次`}${x.feedback ? `：${esc(cut(x.feedback, 120))}` : ''}</div><div class="nim-chg-list">${x.changes.map(one).join('')}</div>`)
+                    .join('')}`;
+            }
             if (fixes.length) {
                 const live = fixes.filter(({ x }) => !x.reverted).length;
                 pChanges += `<div class="nim-sub">对照原文改的 ${fixes.length} 处${live < fixes.length ? `<span class="nim-muted">　撤销了 ${fixes.length - live} 处</span>` : ''}</div><div class="nim-muted">改错的点「撤销这条」换回原来的译文；撤销后还能用「撤销」按钮恢复。</div><div class="nim-chg-list">${fixes
@@ -6921,9 +6940,12 @@ onmessage = async (e) => {
                     })
                     .join('')}</div>`;
             }
+            // AI 最初补的句子，后来被按要求改、手动编辑改掉了的：标出来，免得以为它还在正文里
+            const bodyNorm = (r.finalParas || []).join('\n').replace(/\s+/g, '');
+            const gone = new Set(patches.filter((x) => !x.reverted && String(x.text || '').replace(/\s+/g, '') && !bodyNorm.includes(String(x.text).replace(/\s+/g, ''))));
             if (patches.length)
-                pChanges += `<div class="nim-sub">AI 补进去的 ${patches.length} 处${r.patchStats.addedChars ? `<span class="nim-muted">　共多了 ${r.patchStats.addedChars} 字</span>` : ''}</div>${r.patchStats.loose ? `<div class="nim-muted">其中 ${r.patchStats.loose} 处 AI 引用的原句和原文不完全一样，是按最接近的那句放的，位置不对可以写意见让 AI 改。</div>` : ''}<div class="nim-chg-list">${patches
-                    .map((x) => `<div class="nim-chg"><div class="nim-chg-where">「${esc(String(x.anchor || '').slice(0, 40))}」${x.op === 'replace' ? '换成' : x.op === 'para' ? '后面另起一段' : '后面接上'}</div><div class="nim-chg-text">${esc(x.text)}</div></div>`)
+                pChanges += `<div class="nim-sub">AI 最初补进去的 ${patches.length} 处${r.patchStats.addedChars ? `<span class="nim-muted">　共多了 ${r.patchStats.addedChars} 字</span>` : ''}${gone.size ? `<span class="nim-muted">　其中 ${gone.size} 处后来改掉了</span>` : ''}</div>${r.patchStats.loose ? `<div class="nim-muted">其中 ${r.patchStats.loose} 处 AI 引用的原句和原文不完全一样，是按最接近的那句放的，位置不对可以写意见让 AI 改。</div>` : ''}<div class="nim-chg-list">${patches
+                    .map((x) => `<div class="nim-chg ${gone.has(x) ? 'reverted' : ''}"><div class="nim-chg-where">「${esc(String(x.anchor || '').slice(0, 40))}」${x.op === 'replace' ? '换成' : x.op === 'para' ? '后面另起一段' : '后面接上'}</div><div class="nim-chg-text">${gone.has(x) ? `<span class="nim-fix-old">${esc(x.text)}</span>` : esc(x.text)}</div>${gone.has(x) ? '<div class="nim-muted">这句后来改掉了，现在的正文里已经不是这样（按要求改或手动编辑过）</div>' : ''}</div>`)
                     .join('')}</div>`;
             if (!pChanges) pChanges = '<div class="nim-empty">这层 AI 没有改动正文</div>';
             // 世界书和表格
@@ -8754,7 +8776,7 @@ onmessage = async (e) => {
       </div></div>
       <details class="nim-card nim-carry-card" id="nim-carry"><summary><div class="nim-card-head"><div class="nim-card-title">把旧聊天里柏宝绘的图搬过来</div><div class="nim-card-desc" id="nim-carry-badge">没开。改了剧情重新导入时用</div></div><span class="nim-chev"></span></summary>
         <div class="nim-card-body">
-          <div class="nim-muted">改了剧情重新导入时，把旧聊天里柏宝绘画的图搬到新聊天：没改过的段落原样放回去，改过的段落按这一层里的大概位置放。图片文件不动，旧聊天也不动。</div>
+          <div class="nim-muted">改了剧情重新导入时，把旧聊天里柏宝绘画的图搬到新聊天（记忆表格 v2 资料卡里的人物头像、置顶、标签、备注也一起搬）：没改过的段落原样放回去，改过的段落按这一层里的大概位置放。图片文件不动，旧聊天也不动。</div>
           <div class="nim-field"><label>旧角色卡</label><select id="nim-carry-char" class="nim-input"></select></div>
           <div class="nim-field"><label>旧聊天</label><select id="nim-carry-chat" class="nim-input"></select></div>
           <label class="nim-check"><input type="checkbox" id="nim-carry-changed" checked><span class="nim-switch"></span><span>改过的段落也按大概位置搬<span class="nim-hint">不勾就只搬能对上原段落的图，改过的地方之后自己重画</span></span></label>
