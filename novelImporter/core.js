@@ -1220,6 +1220,23 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
     }
 
     /**
+     * 这些修改具体改了什么（给界面的「改动」页看）：每条 { op, n, before:[原来的段落], after:[改成的段落], near }。
+     * 插入的 before 是空的，near 是它挨着的那一段；删除的 after 是空的。没用上的（bad）不算。
+     */
+    function describeEditOps(paras, ops, bad = []) {
+        const skip = new Set(bad);
+        return (ops || [])
+            .filter((o) => !skip.has(o))
+            .map((o) => {
+                const cur = o.n >= 1 ? String(paras[o.n - 1] ?? '') : '';
+                if (o.op === 'replace') return { op: 'replace', n: o.n, before: [cur], after: o.lines.slice() };
+                if (o.op === 'delete') return { op: 'delete', n: o.n, before: [cur], after: [] };
+                return { op: o.op, n: o.n, before: [], after: o.lines.slice(), near: cur };
+            })
+            .filter((c) => c.before.join('\n') !== c.after.join('\n'));
+    }
+
+    /**
      * 自定义标签：每行「标签名：要 AI 往里写什么」，下一行不是「标签名：」开头就接在上一条要求后面。
      * @returns {{tag:string, rule:string}[]}
      */
@@ -4685,7 +4702,10 @@ ${blocks}`;
             const wrap = (t) => (stripMarks(t).trim() ? MARK_OPEN + stripMarks(t) + MARK_CLOSE : t);
             const markedOps = ed.ops.map((o) => ({ ...o, lines: o.lines.map(wrap) }));
             const markedNew = markedBase.length === paras.length ? applyEditOps(markedBase, markedOps).paras.concat(extras) : null;
-            Object.assign(r, { raw, parsed, finalParas, markedParas: markedNew, edited: (old.edited || 0) + 1 });
+            // 这次改了哪些段、从什么改成什么，记在这层上：「改动」页要能看到（以前那一页只列 AI 最初的补丁，按要求改完看着像没变）
+            const changes = describeEditOps(paras, ed.ops, ap.bad);
+            const edits = changes.length ? [...(old.edits || []), { at: Date.now(), feedback: String(feedback || '').slice(0, 500), changes }].slice(-20) : old.edits;
+            Object.assign(r, { raw, parsed, finalParas, markedParas: markedNew, edited: (old.edited || 0) + 1, edits });
             Object.assign(r, settleChangeMarks(r));
             // 这次改的时候已经写进正文的补充句子，从「没放进去」里去掉
             if (r.patchStats && (r.patchStats.failed || []).length) r.patchStats = { ...r.patchStats, failed: pendingFailedPatches(r) };
@@ -6478,6 +6498,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         splitTagList,
         parseCustomTags,
         parseEditResponse,
+        describeEditOps,
         mergeTableOps,
         layerDelayMs,
         applyEditOps,

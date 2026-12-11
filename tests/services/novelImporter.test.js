@@ -2839,6 +2839,53 @@ describe('搬记忆表格 v2 资料卡的头像', () => {
     });
 });
 
+describe('按要求改的记录', () => {
+    it('每次改了哪些段、从什么改成什么记在这层上；撤销后记录跟着回去', async () => {
+        const fill = (w) => `${w}。`.repeat(200);
+        const NOVEL = ['第一章 雨夜', '“你来了。”', '路长远推门而入。', fill('雨声'), '第二章 同行', '“走吧。”', '长安道人笑了笑。', fill('风声')].join('\n');
+        let editReply = '<修改>\n[E1] 替换：改好的第一段。\n[E2] 后面插入：新加的一段。\n[E3] 删除\n[E99] 删除\n</修改>';
+        const engine = C.createEngine({
+            settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 1, tablesEnabled: false, aliasReplaceBy: 'text' },
+            callModel: async (messages, info) => (info.purpose === 'edit' ? editReply : reply({ title: `第${info.layer + 1}段`, patches: info.layer === 0 ? 'P2 | 你来了。” | +裘月寒抬眸道。' : '' })),
+        });
+        engine.prepare(NOVEL);
+        await engine.run();
+        const before = engine.results[0].finalParas.slice();
+        expect(engine.results[0].edits).toBeUndefined();
+        await engine.editLayer(0, '第一段改一下');
+        const r = engine.results[0];
+        expect(r.edits.length).toBe(1);
+        expect(r.edits[0].feedback).toBe('第一段改一下');
+        expect(r.edits[0].changes).toEqual([
+            { op: 'replace', n: 1, before: [before[0]], after: ['改好的第一段。'] },
+            { op: 'after', n: 2, before: [], after: ['新加的一段。'], near: before[1] },
+            { op: 'delete', n: 3, before: [before[2]], after: [] },
+        ]);
+        // 再改一次：接在后面
+        editReply = '<修改>\n[E1] 替换：第二次改的第一段。\n</修改>';
+        await engine.editLayer(0, '再改');
+        expect(engine.results[0].edits.map((x) => x.feedback)).toEqual(['第一段改一下', '再改']);
+        expect(engine.results[0].edits[1].changes[0].before).toEqual(['改好的第一段。']);
+        // 存进度再读回来还在
+        const e2 = C.createEngine({ settings: { layerChars: 500, tablesEnabled: false }, callModel: async () => '' });
+        e2.restore(JSON.parse(JSON.stringify(engine.serialize())));
+        expect(e2.results[0].edits.length).toBe(2);
+        // 撤销一步，记录也回到上一步
+        engine.undoLayer(0);
+        expect(engine.results[0].edits.length).toBe(1);
+        engine.undoLayer(0);
+        expect(engine.results[0].edits).toBeUndefined();
+    });
+
+    it('describeEditOps：和原来一样的替换不算改动', () => {
+        const ops = C.parseEditResponse('<修改>\n[E1] 替换：甲\n[E2] 替换：改了\n[E0] 后面插入：最前面\n</修改>').ops;
+        expect(C.describeEditOps(['甲', '乙'], ops)).toEqual([
+            { op: 'replace', n: 2, before: ['乙'], after: ['改了'] },
+            { op: 'after', n: 0, before: [], after: ['最前面'], near: '' },
+        ]);
+    });
+});
+
 describe('1.7.3 检查出来的问题', () => {
     const fill = (w) => `${w}。`.repeat(200);
     const NOVEL = ['第一章 雨夜', '“你来了。”', '路长远推门而入。', fill('雨声'), '第二章 同行', '“走吧。”', '长安道人笑了笑。', fill('风声')].join('\n');

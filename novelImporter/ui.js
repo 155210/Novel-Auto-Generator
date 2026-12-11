@@ -6898,7 +6898,24 @@ onmessage = async (e) => {
             // 对照原文的校对改动单独列，能一条条撤销
             const fixes = allPatches.map((x, k) => ({ x, k })).filter(({ x }) => x.fix && !failedSet.has(x) && !(failedPids.has(x.pid) && failed.some((f) => f.patch && f.patch.anchor === x.anchor && f.patch.text === x.text)));
             const patches = allPatches.filter((x) => !x.fix && !failedPids.has(x.pid));
-            nChanges = patches.length + failed.length + fixes.length;
+            // 「按要求改」改过的地方：每次改了哪些段、从什么改成什么（最近的一次在最上面）
+            const edits = (r.edits || []).filter((x) => x && Array.isArray(x.changes) && x.changes.length);
+            const nEdits = edits.reduce((n, x) => n + x.changes.length, 0);
+            nChanges = patches.length + failed.length + fixes.length + nEdits;
+            if (edits.length) {
+                const cut = (t, n = 60) => (String(t || '').length > n ? `${String(t).slice(0, n)}…` : String(t || ''));
+                const one = (c) => {
+                    const where =
+                        c.op === 'replace' ? `第 ${c.n} 段改成` : c.op === 'delete' ? `第 ${c.n} 段删掉了` : c.n === 0 ? '在最前面加了' : `在「${esc(cut(c.near, 40))}」${c.op === 'before' ? '前面' : '后面'}加了`;
+                    const was = c.before.length ? `<div class="nim-chg-where">原来：<span class="nim-fix-old">${esc(c.before.join('\n'))}</span></div>` : '';
+                    return `<div class="nim-chg"><div class="nim-chg-where">${where}</div>${was}${c.after.length ? `<div class="nim-chg-text">${esc(c.after.join('\n'))}</div>` : ''}</div>`;
+                };
+                pChanges += `<div class="nim-sub">按要求改的 ${nEdits} 处<span class="nim-muted">　共改了 ${edits.length} 次，最近的在最上面</span></div><div class="nim-muted">段号是改的那一次正文里的段号。划掉的是改之前的，下面是改成的。</div>${edits
+                    .slice()
+                    .reverse()
+                    .map((x, k) => `<div class="nim-muted nim-mt">${k === 0 ? '最近一次' : `倒数第 ${k + 1} 次`}${x.feedback ? `：${esc(cut(x.feedback, 120))}` : ''}</div><div class="nim-chg-list">${x.changes.map(one).join('')}</div>`)
+                    .join('')}`;
+            }
             if (fixes.length) {
                 const live = fixes.filter(({ x }) => !x.reverted).length;
                 pChanges += `<div class="nim-sub">对照原文改的 ${fixes.length} 处${live < fixes.length ? `<span class="nim-muted">　撤销了 ${fixes.length - live} 处</span>` : ''}</div><div class="nim-muted">改错的点「撤销这条」换回原来的译文；撤销后还能用「撤销」按钮恢复。</div><div class="nim-chg-list">${fixes
@@ -6923,9 +6940,12 @@ onmessage = async (e) => {
                     })
                     .join('')}</div>`;
             }
+            // AI 最初补的句子，后来被按要求改、手动编辑改掉了的：标出来，免得以为它还在正文里
+            const bodyNorm = (r.finalParas || []).join('\n').replace(/\s+/g, '');
+            const gone = new Set(patches.filter((x) => !x.reverted && String(x.text || '').replace(/\s+/g, '') && !bodyNorm.includes(String(x.text).replace(/\s+/g, ''))));
             if (patches.length)
-                pChanges += `<div class="nim-sub">AI 补进去的 ${patches.length} 处${r.patchStats.addedChars ? `<span class="nim-muted">　共多了 ${r.patchStats.addedChars} 字</span>` : ''}</div>${r.patchStats.loose ? `<div class="nim-muted">其中 ${r.patchStats.loose} 处 AI 引用的原句和原文不完全一样，是按最接近的那句放的，位置不对可以写意见让 AI 改。</div>` : ''}<div class="nim-chg-list">${patches
-                    .map((x) => `<div class="nim-chg"><div class="nim-chg-where">「${esc(String(x.anchor || '').slice(0, 40))}」${x.op === 'replace' ? '换成' : x.op === 'para' ? '后面另起一段' : '后面接上'}</div><div class="nim-chg-text">${esc(x.text)}</div></div>`)
+                pChanges += `<div class="nim-sub">AI 最初补进去的 ${patches.length} 处${r.patchStats.addedChars ? `<span class="nim-muted">　共多了 ${r.patchStats.addedChars} 字</span>` : ''}${gone.size ? `<span class="nim-muted">　其中 ${gone.size} 处后来改掉了</span>` : ''}</div>${r.patchStats.loose ? `<div class="nim-muted">其中 ${r.patchStats.loose} 处 AI 引用的原句和原文不完全一样，是按最接近的那句放的，位置不对可以写意见让 AI 改。</div>` : ''}<div class="nim-chg-list">${patches
+                    .map((x) => `<div class="nim-chg ${gone.has(x) ? 'reverted' : ''}"><div class="nim-chg-where">「${esc(String(x.anchor || '').slice(0, 40))}」${x.op === 'replace' ? '换成' : x.op === 'para' ? '后面另起一段' : '后面接上'}</div><div class="nim-chg-text">${gone.has(x) ? `<span class="nim-fix-old">${esc(x.text)}</span>` : esc(x.text)}</div>${gone.has(x) ? '<div class="nim-muted">这句后来改掉了，现在的正文里已经不是这样（按要求改或手动编辑过）</div>' : ''}</div>`)
                     .join('')}</div>`;
             if (!pChanges) pChanges = '<div class="nim-empty">这层 AI 没有改动正文</div>';
             // 世界书和表格

@@ -611,6 +611,24 @@ try {
     check('《乙书》跑完，每层只请求了一次', seenB() - beforeB === LAYERS, `${LAYERS} 层，请求了 ${seenB() - beforeB} 次`);
     check('假接口每次收到的都只有一本书的内容', !problems.length, problems.slice(0, 3).join('；'));
 
+    // 14. 「按要求改」改过的地方在详情的「改动」页看得到
+    const idB = await page.evaluate(() => window.NovelImporter._hub.bookList().find((b) => b.name === '乙书').id);
+    await page.evaluate((id) => window.NovelImporter._hub.openBook(id), idB);
+    await waitFor(page, () => window.NovelImporter._state && window.NovelImporter._state.fileName === '乙书.txt' && !!document.getElementById('nim-modal'));
+    const chg = await page.evaluate(() => {
+        const S = window.NovelImporter._state;
+        const r = S.engine.results[0];
+        r.edits = [{ at: Date.now(), feedback: '把第一段改得紧凑一点', changes: [{ op: 'replace', n: 1, before: ['改之前的那一段'], after: ['改之后的那一段'] }, { op: 'after', n: 2, before: [], after: ['新加的一段'], near: '挨着的那一段' }] }];
+        r.parsed.patches = [{ pid: 1, op: 'after', anchor: '某句', text: '这句补丁后来被改掉了，正文里没有' }];
+        S.selected = 0;
+        window.NovelImporter.switchTab('run');
+        window.NovelImporter._renderAll();
+        const pane = document.querySelector('#nim-modal [data-dpane="changes"]');
+        return pane ? pane.textContent : '';
+    });
+    check('「改动」页列出按要求改的前后对比', chg.includes('按要求改的 2 处') && chg.includes('改之前的那一段') && chg.includes('改之后的那一段') && chg.includes('把第一段改得紧凑一点') && chg.includes('新加的一段'), chg.slice(0, 200));
+    check('AI 最初的补丁后来被改掉的会标出来', chg.includes('其中 1 处后来改掉了') && chg.includes('这句后来改掉了'), chg.slice(0, 300));
+
     check('整个过程页面没有报错', !pageErrors.length, pageErrors.slice(0, 3).join('\n     '));
 } catch (e) {
     check('测试跑完整', false, String(e && e.stack ? e.stack : e));
