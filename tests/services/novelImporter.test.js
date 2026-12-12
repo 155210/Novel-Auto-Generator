@@ -2660,7 +2660,7 @@ describe('从旧聊天搬柏宝绘插图', () => {
         expect(st[C.bbiHash(tagA)]).toEqual([entry('/user/images/a.png', 0)]);
         expect(st[C.bbiHash(book)]).toEqual([entry('/user/images/book2.png', 1)]);
         expect(st[C.bbiHash(tagB)]).toEqual([entry('/user/images/b.png', 2)]);
-        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false, cardAvatars: 0, cardNotes: 0 });
+        expect(stats).toEqual({ layers: 1, tags: 2, images: 2, exact: 2, approx: 0, manual: 0, dropped: 0, approxList: [], droppedList: [], charFloors: 0, charOps: 0, charBase: false, cardAvatars: 0, cardNotes: 0 });
         expect(m.extra.novel_importer.layer).toBe(0);
     });
 
@@ -2675,6 +2675,32 @@ describe('从旧聊天搬柏宝绘插图', () => {
         expect(off.chat[1]).toBe(fresh[1]);
         expect(off.stats.dropped).toBe(1);
         expect(off.stats.droppedList[0].oldBefore).toBe('丁。');
+    });
+
+    it('按大概位置放错了可以手动选放在哪段后面，正文重处理行号变了也认得；没搬的也能手动放', () => {
+        const fresh = [{ user_name: 'u' }, newMsg(1, `<content>\n新甲。\n新乙。\n新丙。\n新丁。\n</content>`)];
+        const auto = C.carryBbiImages(fresh, oldChat);
+        const a = auto.stats.approxList[0];
+        expect(a.key).toBe('L1#0');
+        expect(a.choices).toEqual(['新甲。', '新乙。', '新丙。', '新丁。']);
+        expect([a.pos, a.manual]).toEqual([3, false]);
+        const r = C.carryBbiImages(fresh, oldChat, { manual: { 'L1#0': '新乙。' } });
+        expect(r.chat[1].mes).toBe(`<content>\n新甲。\n新乙。\n${tagC}\n新丙。\n新丁。\n</content>`);
+        expect([r.stats.approx, r.stats.manual, r.stats.approxList[0].manual, r.stats.approxList[0].pos]).toEqual([1, 1, true, 1]);
+        expect(r.chat[1].extra.bbiImage['0'][C.bbiHash(tagC)]).toEqual([entry('/user/images/c.png', 0)]);
+        // 放到开头
+        const top = C.carryBbiImages(fresh, oldChat, { manual: { 'L1#0': '' } });
+        expect(top.chat[1].mes).toBe(`<content>\n${tagC}\n新甲。\n新乙。\n新丙。\n新丁。\n</content>`);
+        // 前面多了一段，按原文还是放在「新乙。」后面
+        const fresh2 = [{ user_name: 'u' }, newMsg(1, `<content>\n序。\n新甲。\n新乙。\n新丙。\n新丁。\n</content>`)];
+        expect(C.carryBbiImages(fresh2, oldChat, { manual: { 'L1#0': '新乙。' } }).chat[1].mes).toBe(`<content>\n序。\n新甲。\n新乙。\n${tagC}\n新丙。\n新丁。\n</content>`);
+        // 选的那段被删了：退回大概位置
+        const gone = C.carryBbiImages(fresh, oldChat, { manual: { 'L1#0': '不存在。' } });
+        expect([gone.stats.manual, gone.chat[1].mes]).toEqual([0, auto.chat[1].mes]);
+        // 关掉「改过的也搬」时，手动选过的照样放
+        const off = C.carryBbiImages(fresh, oldChat, { changed: false, manual: { 'L1#0': '新甲。' } });
+        expect(off.chat[1].mes).toBe(`<content>\n新甲。\n${tagC}\n新乙。\n新丙。\n新丁。\n</content>`);
+        expect(C.carryBbiImages(fresh, oldChat, { changed: false }).stats.droppedList[0].choices).toEqual(['新甲。', '新乙。', '新丙。', '新丁。']);
     });
 
     it('旧聊天没有层号时按楼层顺序对；能读酒馆导出的 jsonl', () => {
