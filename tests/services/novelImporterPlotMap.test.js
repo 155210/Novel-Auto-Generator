@@ -452,6 +452,29 @@ describe('剧情地图：AI 提议的层号和发出去的地图大小', () => {
         expect(ov.points.dropped).toBe(1);
     });
 
+    it('限定从第几层开始：提示词里写明范围，前面的改写点不收；不限定时和以前一样', () => {
+        const layers = Array.from({ length: 10 }, (_, i) => ({ index: i }));
+        const plan = M.normalizePlan(null);
+        const a = M.buildOverallPrompt(layers, plan, { request: '改设定', fromLayer: 6 });
+        expect(a).toContain('只改第 7 层到第 10 层');
+        expect(a).toContain('第 1 到第 6 层已经定稿');
+        expect(M.buildSuggestPrompt(layers, plan, { fromLayer: 6 })).toContain('只改第 7 层到第 10 层');
+        for (const from of [0, undefined, 10, 99]) {
+            expect(M.buildOverallPrompt(layers, plan, { request: '改设定', fromLayer: from })).not.toContain('已经定稿');
+            expect(M.buildSuggestPrompt(layers, plan, { fromLayer: from })).not.toContain('已经定稿');
+        }
+        const raw = JSON.stringify([{ 层: 3, 改法: '前面的' }, { 层: 7, 接回: 8, 改法: '新章节的' }, { 层: 12, 改法: '超出的' }]);
+        const list = M.parseSuggestResponse(raw, null, 10, 6);
+        expect(list.map((x) => x.change)).toEqual(['新章节的']);
+        expect([list.early, list.dropped]).toEqual([1, 1]);
+        const all = M.parseSuggestResponse(raw, null, 10);
+        expect(all.map((x) => x.change)).toEqual(['前面的', '新章节的']);
+        expect(all.early).toBe(0);
+        const ov = M.parseOverallResponse(JSON.stringify({ 思路: 'x', 新设定: [], 改写点: JSON.parse(raw) }), null, 10, 6);
+        expect(ov.points.map((x) => x.layer)).toEqual([6]);
+        expect(ov.points.early).toBe(1);
+    });
+
     it('剧情地图太长时一级一级压到上限以内，短的不动', () => {
         const layers = Array.from({ length: 400 }, (_, i) => ({ index: i }));
         let plan = M.normalizePlan(null);
