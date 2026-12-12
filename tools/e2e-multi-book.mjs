@@ -627,6 +627,20 @@ try {
         return pane ? pane.textContent : '';
     });
     check('「改动」页列出按要求改的前后对比', chg.includes('按要求改的 2 处') && chg.includes('改之前的那一段') && chg.includes('改之后的那一段') && chg.includes('把第一段改得紧凑一点') && chg.includes('新加的一段'), chg.slice(0, 200));
+    // 15. 剧情地图：「只针对没处理的」把范围填成第一个没处理的层
+    const fromV = await page.evaluate(() => {
+        const S = window.NovelImporter._state;
+        const saved = S.engine.results[2];
+        S.engine.results[2] = null; // 当作第 3 层还没处理
+        window.NovelImporter.switchTab('map');
+        document.getElementById('nim-map-from-todo').click();
+        const v = document.getElementById('nim-map-from').value;
+        document.getElementById('nim-map-from-clear').click();
+        const cleared = document.getElementById('nim-map-from').value;
+        S.engine.results[2] = saved;
+        return `${v}|${cleared}`;
+    });
+    check('「只针对没处理的」填成第一个没处理的层，「清空」回到全书', fromV === '3|', fromV);
     check('AI 最初的补丁后来被改掉的会标出来', chg.includes('其中 1 处后来改掉了') && chg.includes('这句后来改掉了'), chg.slice(0, 300));
 
     check('整个过程页面没有报错', !pageErrors.length, pageErrors.slice(0, 3).join('\n     '));

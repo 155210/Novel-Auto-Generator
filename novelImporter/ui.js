@@ -4415,6 +4415,7 @@ onmessage = async (e) => {
         const overallHtml = ov
             ? `<div class="nim-sub">整体改写方案</div><div class="nim-map-overall">
                 ${ov.request ? `<div class="nim-muted">你的要求：${esc(ov.request)}</div>` : ''}
+                ${ov.fromLayer ? `<div class="nim-muted">范围：只从第 ${ov.fromLayer + 1} 层开始出改写点</div>` : ''}
                 ${ov.idea ? `<div>${esc(ov.idea)}</div>` : ''}
                 ${ov.facts && ov.facts.length ? `<div class="nim-sub">新设定（全书生效）</div><ul>${ov.facts.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}
                 <div class="nim-row">${ov.facts && ov.facts.length ? `<button class="nim-btn sm ${ov.applied ? '' : 'primary'}" data-map-act="overall-facts" ${ov.applied ? 'disabled' : ''}>${ov.applied ? '新设定已加进事实账本' : '把新设定加进事实账本'}</button>` : ''}${ov.applied ? '<button class="nim-btn sm" data-map-act="ledger-open">看事实账本</button>' : ''}<button class="nim-btn sm ghost" data-map-act="overall-drop">不要这个方案</button><button class="nim-btn sm ghost" data-map-act="clear-instr">清空各层改写指令</button></div>
@@ -4979,6 +4980,25 @@ onmessage = async (e) => {
 
     // --------- D4 AI 提议、D5/D8 新大纲 ---------
 
+    /** 「只从第几层开始出改写点」填的层（从 0 数）；空着、填得不对是 0（全书） */
+    function planFromLayer() {
+        const e = mapEngine();
+        const el = $('nim-map-from');
+        const v = el ? parseInt(el.value, 10) : mapUi.planFrom || 0;
+        const n = Number.isFinite(v) && v > 1 ? v - 1 : 0;
+        mapUi.planFrom = n ? n + 1 : 0;
+        return e && n < e.layers.length ? n : 0;
+    }
+
+    /** 从头数连续处理完了多少层（下一层就是第一个没处理的） */
+    function doneLayerCount() {
+        const e = mapEngine();
+        if (!e) return 0;
+        let n = 0;
+        while (n < e.layers.length && e.results[n] && e.results[n].status === 'done') n++;
+        return n;
+    }
+
     function mapPromptChars() {
         return Math.max(2000, Math.floor(Number(State.settings.mapPromptChars)) || PM.MAP_PROMPT_CHARS);
     }
@@ -5005,10 +5025,13 @@ onmessage = async (e) => {
             const pref = (State.settings.mapToxic || '') + (State.settings.divergenceDirection ? `\n改写方向：${State.settings.divergenceDirection}` : '');
             const maxChars = mapPromptChars();
             noteMapFit(e, maxChars);
-            const prompt = PM.buildSuggestPrompt(e.layers, State.plan, { preference: pref, toxicRules: State.settings.divergenceRules, protagonist: mapHero(), judgeNotes: C.TOXIC_JUDGE_NOTES, maxChars });
+            const fromLayer = planFromLayer();
+            if (fromLayer) log(`AI 提议改写点：只从第 ${fromLayer + 1} 层开始提，前面的层只当前情`);
+            const prompt = PM.buildSuggestPrompt(e.layers, State.plan, { preference: pref, toxicRules: State.settings.divergenceRules, protagonist: mapHero(), judgeNotes: C.TOXIC_JUDGE_NOTES, maxChars, fromLayer });
             const res = await callSideAPI(prompt, { signal: mapUi.busyCtl.signal, maxTokens: sideMaxTokens(4000), messages: planMessages(prompt), onChunk: (_d, full, think) => mapLive('AI 提议改写点', liveText(full, think)) });
             mapLive('AI 提议改写点', res.text, false, true);
-            const list = PM.parseSuggestResponse(res.text, C.parseLooseJson, e.layers.length);
+            const list = PM.parseSuggestResponse(res.text, C.parseLooseJson, e.layers.length, fromLayer);
+            if (list.early) log(`AI 提的改写点里有 ${list.early} 条在第 ${fromLayer + 1} 层之前，按你限定的范围没有收`);
             if (list.dropped) log(`AI 提的改写点里有 ${list.dropped} 条的层号超出了这本书的层数（一共 ${e.layers.length} 层），没有收`);
             State.plan = { ...State.plan, suggestions: [...list] };
             savePlan();
@@ -5049,10 +5072,14 @@ onmessage = async (e) => {
             const prev = revise ? { idea: ov.idea, facts: ov.facts, points: ov.points || State.plan.suggestions } : null;
             const maxChars = mapPromptChars();
             noteMapFit(e, maxChars);
-            const prompt = PM.buildOverallPrompt(e.layers, State.plan, { request, protagonist: mapHero(), prev, feedback: rounds, maxChars });
+            // 按意见改方案时沿用出这份方案时的范围
+            const fromLayer = revise ? Math.min(Number(ov.fromLayer) || 0, e.layers.length - 1) : planFromLayer();
+            if (fromLayer) log(`整体方案：只从第 ${fromLayer + 1} 层开始出改写点，前面的层只当前情`);
+            const prompt = PM.buildOverallPrompt(e.layers, State.plan, { request, protagonist: mapHero(), prev, feedback: rounds, maxChars, fromLayer });
             const res = await callSideAPI(prompt, { signal: mapUi.busyCtl.signal, maxTokens: sideMaxTokens(8000), messages: planMessages(prompt), onChunk: (_d, full, think) => mapLive(key, liveText(full, think)) });
             mapLive(key, res.text, false, true);
-            const r = PM.parseOverallResponse(res.text, C.parseLooseJson, e.layers.length);
+            const r = PM.parseOverallResponse(res.text, C.parseLooseJson, e.layers.length, fromLayer);
+            if (r.points.early) log(`方案里有 ${r.points.early} 个改写点在第 ${fromLayer + 1} 层之前，按你限定的范围没有收`);
             if (r.points.dropped) log(`方案里有 ${r.points.dropped} 个改写点的层号超出了这本书的层数（一共 ${e.layers.length} 层），没有收`);
             r.points = [...r.points];
             // 新设定没变就保持「已加进账本」；变了要重新加（加的时候会换掉旧的那几条）
@@ -5060,7 +5087,7 @@ onmessage = async (e) => {
             State.plan = {
                 ...PM.bumpPlanGen(State.plan, ov && (ov.points || [])),
                 overallReq: request,
-                overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (ov && ov.appliedFacts) || [] },
+                overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (ov && ov.appliedFacts) || [], fromLayer },
                 suggestions: r.points,
             };
             if (revise) mapUi.overallFb = ''; // 各层意见随新方案一起清空（新方案的 pointFb 是空的）
@@ -5388,6 +5415,21 @@ onmessage = async (e) => {
         });
         on('nim-foot-scanstop', 'click', stopMapWork);
         on('nim-map-suggest', 'click', suggestPoints);
+        on('nim-map-from-todo', 'click', () => {
+            const e = mapEngine();
+            const el = $('nim-map-from');
+            if (!e || !el) return;
+            const n = doneLayerCount();
+            if (!n) return toast('还没有处理完的层，空着就是全书', 'info');
+            if (n >= e.layers.length) return toast('所有层都处理完了，没有没处理的层', 'info');
+            el.value = String(n + 1);
+            mapUi.planFrom = n + 1;
+            toast(`只从第 ${n + 1} 层开始出改写点（前 ${n} 层已经处理完）`, 'success');
+        });
+        on('nim-map-from-clear', 'click', () => {
+            if ($('nim-map-from')) $('nim-map-from').value = '';
+            mapUi.planFrom = 0;
+        });
         on('nim-map-overall', 'click', () => overallPlan(false));
         // 意见框在地图里，地图重画时靠 mapUi 里存的草稿填回去
         $('nim-modal').addEventListener('input', (ev) => {
@@ -5489,6 +5531,9 @@ onmessage = async (e) => {
            <div id="nim-map-scanstate" class="nim-muted"></div>
            <div id="nim-map-est" class="nim-muted"></div>
            <details class="nim-fold" id="nim-map-live-box"><summary>实时输出</summary><div id="nim-map-live" class="nim-map-live"></div></details>
+           <div class="nim-field nim-mt"><label>只从第几层开始出改写点</label>
+             <div class="nim-row" style="margin-top:0"><input id="nim-map-from" class="nim-input" type="number" min="1" step="1" placeholder="空着 = 全书" style="max-width:150px"><button type="button" id="nim-map-from-todo" class="nim-btn sm">只针对没处理的</button><button type="button" id="nim-map-from-clear" class="nim-btn sm ghost">清空</button></div>
+             <div class="nim-hint">空着就是全书都可以改（默认）。导入了新章节、只想给新章节出方案时，点「只针对没处理的」：下面两个按钮出的改写点就只落在这一层以后，「全部采用」不会写到前面已经处理好的层。AI 照样会看前面的剧情当前情。</div></div>
            <div class="nim-row"><button id="nim-map-suggest" class="nim-btn">AI 提议改写点</button></div>
            <div class="nim-field nim-mt"><label>整体改写（改设定、改主线，AI 通读全书大纲后出方案）</label>
              <textarea id="nim-map-overall-req" class="nim-input nim-textarea" rows="3" placeholder="比如：去掉奴隶设定，地牢里的女孩都是自愿跟随的伙伴，契约改成雇佣关系，可以随时解约"></textarea>
