@@ -350,9 +350,12 @@
      * 撤掉旧版改写点写进各层的指令（用户手改过、对不上原文的那条不动）和顺带标的接回。
      * 返回 { plan, layers: 撤了哪些层, kept: 对不上没撤的条数 }
      */
-    function stripOldAdopted(plan) {
+    function stripOldAdopted(plan, minLayer = 0) {
         let p = normalizePlan(plan);
-        const old = p.adopted.filter((a) => (Number(a.gen) || 0) < p.gen);
+        // minLayer：新方案只管第几层往后（从 0 数），前面层的旧指令是定稿，不撤
+        const min = Math.max(0, Math.floor(Number(minLayer)) || 0);
+        const isOld = (a) => (Number(a.gen) || 0) < p.gen && (Number(a.layer) || 0) >= min;
+        const old = p.adopted.filter(isOld);
         if (!old.length) return { plan: p, layers: [], kept: 0 };
         const layers = new Set();
         let kept = 0;
@@ -366,7 +369,8 @@
             }
             if (a.resume !== null && a.resume !== undefined && layerPlan(p, a.resume).resume) p = setLayerPlan(p, a.resume, { resume: false });
         }
-        p = { ...p, adopted: p.adopted.filter((a) => (Number(a.gen) || 0) >= p.gen) };
+        const gone = new Set(old);
+        p = { ...p, adopted: p.adopted.filter((a) => !gone.has(a)) };
         return { plan: p, layers: [...layers].sort((x, y) => x - y), kept };
     }
 
@@ -377,7 +381,7 @@
     function adoptPoint(plan, s, opts = {}) {
         // 只有整体方案的改写点会被新一版换掉；单独的「AI 提议」不记、不撤
         const overall = !!opts.overall;
-        const r = overall ? stripOldAdopted(plan) : { plan: normalizePlan(plan), layers: [], kept: 0 };
+        const r = overall ? stripOldAdopted(plan, opts.minLayer) : { plan: normalizePlan(plan), layers: [], kept: 0 };
         let p = r.plan;
         const text = String((s && s.change) || '').trim();
         if (!s || !text) return { plan: p, replaced: r };
@@ -581,32 +585,82 @@
     }
 
     /** 只从第 fromLayer 层（从 0 数）开始出改写点时，加在要求里的那一条；不限就是空的 */
-    function rangeRule(fromLayer, total) {
+    function rangeRule(fromLayer, total, hasSettled = false) {
         const from = Math.floor(Number(fromLayer)) || 0;
         if (from <= 0 || from >= total) return '';
-        return `\n- 这次只改第 ${from + 1} 层到第 ${total} 层：每条改写点的「层」必须在这个范围里。第 1 到第 ${from} 层已经定稿，只当前情看，不要给它们出改写点`;
+        return `\n- 这次只改第 ${from + 1} 层到第 ${total} 层：每条改写点的「层」必须在这个范围里。第 1 到第 ${from} 层已经定稿，只当前情看，不要给它们出改写点${hasSettled ? `\n- 前面的层不是原文的样子了：「前面已经定下来的改动」里的设定和改法都已经生效，剧情地图里前面那些层要按改过之后的来理解。新方案必须接着它们往下写，不能推翻、不能和它们矛盾；"新设定"只写这次新加的，已经有的不要重复` : ''}`;
     }
 
-    function buildSuggestPrompt(layers, plan, { preference = '', toxicRules = '', protagonist = '', judgeNotes = '', maxChars, fromLayer = 0 } = {}) {
+    /**
+     * 只出后面层的方案时，把前面已经定下来的改动列给 AI 看，免得新方案和前面打架。
+     * facts：事实账本里的行 [{text, from}]（from 从 0 数，从第几层起生效）；加上前面各层的改写指令和新大纲。
+     * 不限范围、或者前面什么都没改，就是空的。
+     */
+    function settledText(layers, plan, { fromLayer = 0, facts = [], maxChars = 12000 } = {}) {
+        const from = Math.floor(Number(fromLayer)) || 0;
+        if (from <= 0 || from >= layers.length) return '';
+        const cut = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+        const seen = new Set();
+        const fl = [];
+        for (const f of facts || []) {
+            const text = String((f && f.text) || '').replace(/\s+/g, ' ').trim();
+            if (!text || seen.has(text)) continue;
+            seen.add(text);
+            const at = Math.floor(Number(f.from)) || 0;
+            fl.push(`- ${at > 0 ? `（第 ${at + 1} 层起）` : ''}${cut(text, 200)}`);
+        }
+        const dl = [];
+        for (const l of layers) {
+            if (l.index >= from) break;
+            const lp = layerPlan(plan, l.index);
+            const parts = [];
+            if (lp.instruction.trim()) parts.push(cut(lp.instruction.replace(/\s*\n\s*/g, '；').trim(), 300));
+            if (lp.outline.trim()) parts.push(`新大纲：${cut(lp.outline.replace(/\s*\n\s*/g, '；').trim(), 300)}`);
+            if (lp.insert.trim()) parts.push(`这层后面插了一段：${cut(lp.insert.replace(/\s*\n\s*/g, '；').trim(), 200)}`);
+            if (lp.skip) parts.push('这层跳过不要了');
+            if (parts.length) dl.push(`- 第${l.index + 1}层：${parts.join('；')}`);
+        }
+        if (!fl.length && !dl.length) return '';
+        const max = Math.max(1000, Math.floor(Number(maxChars)) || 12000);
+        // 放不下时保后面的（离这次要改的层近）
+        const fit = (arr, room) => {
+            const out = [];
+            let n = 0;
+            for (let k = arr.length - 1; k >= 0; k--) {
+                n += arr[k].length + 1;
+                if (n > room && out.length) break;
+                out.unshift(arr[k]);
+            }
+            return out.length < arr.length ? [`- （更早的 ${arr.length - out.length} 条略）`, ...out] : out;
+        };
+        const half = Math.floor(max / 2);
+        const f2 = fit(fl, dl.length ? half : max);
+        const d2 = fit(dl, max - f2.join('\n').length);
+        return `\n## 前面已经定下来的改动（第 1 到第 ${from} 层，已经生效）${f2.length ? `\n和原文不一样的设定、事实：\n${f2.join('\n')}` : ''}${d2.length ? `\n前面各层的改法：\n${d2.join('\n')}` : ''}\n`;
+    }
+
+    function buildSuggestPrompt(layers, plan, { preference = '', toxicRules = '', protagonist = '', judgeNotes = '', maxChars, fromLayer = 0, facts = [] } = {}) {
+        const settled = settledText(layers, plan, { fromLayer, facts });
         return `你是网文编辑。下面是一部长篇小说按层整理的剧情地图（每层一句话概括、摘要，标了读者的雷点和涉及的人）。读者想改掉不喜欢的剧情，请找出最值得改的层，给出具体改法。
 ${protagonist ? `\n本书主角是「${protagonist}」。主角自己的感情戏、亲热戏不是雷点。\n` : ''}
 ## 读者的偏好和雷点
 ${preference || toxicRules || DEFAULT_TOXIC}${judgeNotes ? `\n${judgeNotes}` : ''}
-
+${settled}
 ## 剧情地图
 ${mapLinesFit(layers, plan, maxChars).text}
 
 ## 要求
 - 只挑真正需要改的层，按层号从小到大，最多 30 条
 - 每条写清：从哪层开始改、怎么改（改成什么样）、到第几层可以接回原文
-- 改法要能让后面的剧情顺下去，不要只说「删掉」${rangeRule(fromLayer, layers.length)}
+- 改法要能让后面的剧情顺下去，不要只说「删掉」${rangeRule(fromLayer, layers.length, !!settled)}
 
 ## 输出格式（只输出这个 JSON 数组）
 [{"层": 12, "接回": 15, "原因": "原剧情是什么、为什么要改", "改法": "具体改成什么"}]`;
     }
 
     /** 整体改写：AI 通读全书剧情地图，按用户要求（比如改掉某个底层设定）出新设定和要跟着改的层 */
-    function buildOverallPrompt(layers, plan, { request = '', protagonist = '', prev = null, feedback = [], maxChars, fromLayer = 0 } = {}) {
+    function buildOverallPrompt(layers, plan, { request = '', protagonist = '', prev = null, feedback = [], maxChars, fromLayer = 0, facts = [] } = {}) {
+        const settled = settledText(layers, plan, { fromLayer, facts });
         // prev：上一版方案；feedback：读者对方案提过的意见（按先后，最后一条是这次的）
         const revise = !!(prev && feedback.length);
         const prevText = revise
@@ -616,7 +670,7 @@ ${mapLinesFit(layers, plan, maxChars).text}
 ${protagonist ? `\n本书主角是「${protagonist}」。\n` : ''}
 ## 读者想怎么改
 ${request}
-${prevText}
+${settled}${prevText}
 ## 剧情地图
 ${mapLinesFit(layers, plan, maxChars).text}
 
@@ -624,7 +678,7 @@ ${mapLinesFit(layers, plan, maxChars).text}
 - 先想清楚：原来的设定是什么、改成什么，哪些人物关系、情节动机、后续事件要跟着变，怎样改动最小又前后自洽
 - "新设定"：改动后全书都要遵守、和原文不一样的事实，一条一句，写清楚，比如「奴隶契约改为雇佣契约，双方可以解约」；这些会在正式处理每一层时都带上，原文和它冲突的地方都会被改写
 - "改写点"：原文和新设定冲突、需要具体改法的层，按层号从小到大，最多 40 条；每条写清从哪层开始改、怎么改、到第几层可以接回原文（一直要改就不写接回）
-- 改法要具体到人物和事件，让后面的剧情顺得下去${rangeRule(fromLayer, layers.length)}
+- 改法要具体到人物和事件，让后面的剧情顺得下去${rangeRule(fromLayer, layers.length, !!settled)}
 
 ## 输出格式（只输出这个 JSON）
 {"思路": "100 到 300 字，整体怎么改、为什么这样改", "新设定": ["一条一句"], "改写点": [{"层": 12, "接回": 15, "原因": "原剧情是什么、和新设定哪里冲突", "改法": "具体改成什么"}]}`;
@@ -942,6 +996,7 @@ ${after || '（到结尾）'}
         mapLines,
         plotDigest,
         buildSuggestPrompt,
+        settledText,
         buildOverallPrompt,
         mapLinesFit,
         MAP_PROMPT_CHARS,

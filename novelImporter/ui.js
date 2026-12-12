@@ -5027,7 +5027,7 @@ onmessage = async (e) => {
             noteMapFit(e, maxChars);
             const fromLayer = planFromLayer();
             if (fromLayer) log(`AI 提议改写点：只从第 ${fromLayer + 1} 层开始提，前面的层只当前情`);
-            const prompt = PM.buildSuggestPrompt(e.layers, State.plan, { preference: pref, toxicRules: State.settings.divergenceRules, protagonist: mapHero(), judgeNotes: C.TOXIC_JUDGE_NOTES, maxChars, fromLayer });
+            const prompt = PM.buildSuggestPrompt(e.layers, State.plan, { preference: pref, toxicRules: State.settings.divergenceRules, protagonist: mapHero(), judgeNotes: C.TOXIC_JUDGE_NOTES, maxChars, fromLayer, facts: fromLayer ? settledFacts(fromLayer) : [] });
             const res = await callSideAPI(prompt, { signal: mapUi.busyCtl.signal, maxTokens: sideMaxTokens(4000), messages: planMessages(prompt), onChunk: (_d, full, think) => mapLive('AI 提议改写点', liveText(full, think)) });
             mapLive('AI 提议改写点', res.text, false, true);
             const list = PM.parseSuggestResponse(res.text, C.parseLooseJson, e.layers.length, fromLayer);
@@ -5075,7 +5075,7 @@ onmessage = async (e) => {
             // 按意见改方案时沿用出这份方案时的范围
             const fromLayer = revise ? Math.min(Number(ov.fromLayer) || 0, e.layers.length - 1) : planFromLayer();
             if (fromLayer) log(`整体方案：只从第 ${fromLayer + 1} 层开始出改写点，前面的层只当前情`);
-            const prompt = PM.buildOverallPrompt(e.layers, State.plan, { request, protagonist: mapHero(), prev, feedback: rounds, maxChars, fromLayer });
+            const prompt = PM.buildOverallPrompt(e.layers, State.plan, { request, protagonist: mapHero(), prev, feedback: rounds, maxChars, fromLayer, facts: fromLayer ? settledFacts(fromLayer, ov && ov.appliedFrom === fromLayer ? ov.appliedFacts : []) : [] });
             const res = await callSideAPI(prompt, { signal: mapUi.busyCtl.signal, maxTokens: sideMaxTokens(8000), messages: planMessages(prompt), onChunk: (_d, full, think) => mapLive(key, liveText(full, think)) });
             mapLive(key, res.text, false, true);
             const r = PM.parseOverallResponse(res.text, C.parseLooseJson, e.layers.length, fromLayer);
@@ -5083,16 +5083,18 @@ onmessage = async (e) => {
             if (r.points.dropped) log(`方案里有 ${r.points.dropped} 个改写点的层号超出了这本书的层数（一共 ${e.layers.length} 层），没有收`);
             r.points = [...r.points];
             // 新设定没变就保持「已加进账本」；变了要重新加（加的时候会换掉旧的那几条）
-            const sameFacts = ov && ov.applied && JSON.stringify(ov.facts) === JSON.stringify(r.facts);
+            // 范围换了（比如上一份是全书的，这次只出后面的）：上一份加进账本的新设定是前面的定稿，留着不动，这份的另算
+            const sameRange = !!ov && (Number(ov.fromLayer) || 0) === fromLayer;
+            const sameFacts = ov && sameRange && ov.applied && JSON.stringify(ov.facts) === JSON.stringify(r.facts);
             State.plan = {
                 ...PM.bumpPlanGen(State.plan, ov && (ov.points || [])),
                 overallReq: request,
-                overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (ov && ov.appliedFacts) || [], fromLayer },
+                overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (sameRange && ov.appliedFacts) || [], appliedFrom: sameRange ? Number(ov.appliedFrom) || 0 : fromLayer, fromLayer },
                 suggestions: r.points,
             };
             if (revise) mapUi.overallFb = ''; // 各层意见随新方案一起清空（新方案的 pointFb 是空的）
             savePlan();
-            toast(`${revise ? `方案改好了（第 ${rounds.length} 轮）` : '整体方案出来了'}：${r.facts.length} 条新设定，${r.points.length} 个改写点${ov && ov.applied && !sameFacts ? '。新设定变了，要重新点「把新设定加进事实账本」' : ''}`, 'success');
+            toast(`${revise ? `方案改好了（第 ${rounds.length} 轮）` : '整体方案出来了'}：${r.facts.length} 条新设定，${r.points.length} 个改写点${ov && sameRange && ov.applied && !sameFacts ? '。新设定变了，要重新点「把新设定加进事实账本」' : ''}`, 'success');
         } catch (err) {
             if (String(err.message) === 'ABORTED') toast('已停止', 'info');
             else toast(`出方案失败：${err.message}`, 'error');
@@ -5105,24 +5107,34 @@ onmessage = async (e) => {
         }
     }
 
-    /** 新设定写进事实账本（从第 1 层起生效），正式处理时每层都带上，原文冲突就改写 */
+    /** 出后面层的方案时给 AI 看的「前面已经定下来的事实」：账本里在第 fromLayer 层之前就生效的（skip：这份方案自己加进去的，不算） */
+    function settledFacts(fromLayer, skip = []) {
+        const own = new Set(skip || []);
+        return currentLedgerRows()
+            .filter((r) => r.from <= fromLayer && !(own.has(r.text) && !r.ai && r.from === fromLayer))
+            .map((r) => ({ text: r.text, from: r.from }));
+    }
+
+    /** 新设定写进事实账本（全书方案从第 1 层起生效，只出后面层的方案从它开始的那层起生效），正式处理时每层都带上，原文冲突就改写 */
     function applyOverallFacts() {
         const ov = State.plan.overall;
         if (!ov || !ov.facts || !ov.facts.length) return;
-        // 改过方案的话，先撤掉上一版加进去的新设定
+        const from = Number(ov.fromLayer) || 0;
+        // 改过方案的话，先撤掉上一版加进去的新设定（只撤这份方案自己加的，别的方案定下来的不动）
         const old = new Set(ov.appliedFacts || []);
-        const kept = (State.ledgerManual || []).filter((m) => !(Number(m.from) === 0 && old.has(m.text)));
+        const oldFrom = Number(ov.appliedFrom) || 0;
+        const kept = (State.ledgerManual || []).filter((m) => !(Number(m.from) === oldFrom && old.has(m.text)));
         const have = new Set(kept.map((m) => m.text));
-        const add = ov.facts.filter((f) => !have.has(f)).map((text) => ({ from: 0, text }));
+        const add = ov.facts.filter((f) => !have.has(f)).map((text) => ({ from, text }));
         State.ledgerManual = [...kept, ...add];
         if (!State.settings.divergenceEnabled) {
             State.settings.divergenceEnabled = true;
             saveSettings();
         }
-        State.plan = { ...State.plan, overall: { ...ov, applied: true, appliedFacts: [...ov.facts] } };
+        State.plan = { ...State.plan, overall: { ...ov, applied: true, appliedFacts: [...ov.facts], appliedFrom: from } };
         savePlan();
         renderAll();
-        toast(`加了 ${add.length} 条新设定进事实账本。正式处理时每层都会带上，原文和它冲突的地方会改写`, 'success');
+        toast(`加了 ${add.length} 条新设定进事实账本${from ? `，从第 ${from + 1} 层起生效` : ''}。正式处理时每层都会带上，原文和它冲突的地方会改写`, 'success');
     }
 
     /** 采用时换掉了上一版方案写进去的指令，提示一句 */
@@ -5141,6 +5153,12 @@ onmessage = async (e) => {
         return ov.points.some((x) => PM.pointKey(x) === k);
     }
 
+    /** 现在这份整体方案是从第几层开始的（从 0 数）；采用时只换掉这层往后的旧指令，前面的是定稿 */
+    function overallFrom() {
+        const ov = State.plan.overall;
+        return (ov && Number(ov.fromLayer)) || 0;
+    }
+
     function takeAllSuggestions() {
         const all = State.plan.suggestions || [];
         // 层号超出这本书层数的不采用（老版本留下的；采用了会写进一个不存在的层）
@@ -5149,7 +5167,7 @@ onmessage = async (e) => {
         if (!all.length) return;
         let first = null;
         for (const s of list) {
-            const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
+            const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s), minLayer: overallFrom() });
             State.plan = r.plan;
             if (!first || (!first.layers.length && !first.kept)) first = r.replaced;
         }
@@ -5177,7 +5195,7 @@ onmessage = async (e) => {
             renderMap();
             return toast(`这条写的是第 ${s.layer + 1} 层，这本书没有这一层，已经去掉`, 'warning');
         }
-        const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s) });
+        const r = PM.adoptPoint(State.plan, s, { overall: isOverallPoint(s), minLayer: overallFrom() });
         State.plan = { ...r.plan, suggestions: r.plan.suggestions.filter((_, j) => j !== k) };
         savePlan();
         revealMapLayer(s.layer);

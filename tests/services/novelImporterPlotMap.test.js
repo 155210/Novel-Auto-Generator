@@ -377,6 +377,62 @@ describe('复制全书原剧情', () => {
     });
 });
 
+describe('只出后面层的方案：要看得到前面定下来的改动，采用时不动前面', () => {
+    const PMx = globalThis.NovelImporterPlotMap;
+    const layers = Array.from({ length: 10 }, (_, i) => ({ index: i }));
+    it('提示词里带上前面的新设定和各层改法，并要求不能推翻；不限范围时不带', () => {
+        let p = PMx.normalizePlan({});
+        p = PMx.setLayerPlan(p, 2, { instruction: '师姐没有背叛\n改成两人联手', outline: '两人一起下山' });
+        p = PMx.setLayerPlan(p, 7, { instruction: '范围里的旧指令' });
+        const facts = [{ text: '宗门改成书院', from: 0 }, { text: '师姐活了下来', from: 3 }, { text: '宗门改成书院', from: 0 }];
+        const a = PMx.buildOverallPrompt(layers, p, { request: '后面接着改', fromLayer: 6, facts });
+        expect(a).toContain('## 前面已经定下来的改动（第 1 到第 6 层，已经生效）');
+        expect(a.split('宗门改成书院').length).toBe(2);
+        expect(a).toContain('（第 4 层起）师姐活了下来');
+        expect(a).toContain('第3层：师姐没有背叛；改成两人联手；新大纲：两人一起下山');
+        expect(a).not.toContain('范围里的旧指令');
+        expect(a).toContain('不能推翻');
+        expect(a.indexOf('前面已经定下来的改动')).toBeLessThan(a.indexOf('## 剧情地图'));
+        expect(PMx.buildSuggestPrompt(layers, p, { fromLayer: 6, facts })).toContain('师姐活了下来');
+        // 不限范围：和以前一样
+        expect(PMx.buildOverallPrompt(layers, p, { request: '改', facts })).not.toContain('前面已经定下来');
+        // 前面什么都没改：不加这一段，也不加那条要求
+        const b = PMx.buildOverallPrompt(layers, PMx.normalizePlan({}), { request: '改', fromLayer: 6 });
+        expect(b).not.toContain('前面已经定下来');
+        expect(b).not.toContain('不能推翻');
+        expect(b).toContain('只改第 7 层到第 10 层');
+    });
+    it('太长时保住离得近的', () => {
+        let p = PMx.normalizePlan({});
+        const many = Array.from({ length: 300 }, (_, i) => ({ index: i }));
+        for (let i = 0; i < 250; i++) p = PMx.setLayerPlan(p, i, { instruction: `第${i + 1}层的改法`.padEnd(60, '改') });
+        const t = PMx.settledText(many, p, { fromLayer: 250, maxChars: 2000 });
+        expect(t.length).toBeLessThan(2400);
+        expect(t).toContain('第250层：');
+        expect(t).not.toContain('第1层：');
+        expect(t).toContain('条略）');
+    });
+    it('采用后面层的新方案：前面层旧方案的指令和接回留着，范围里的旧指令换掉', () => {
+        let p = PMx.normalizePlan({});
+        p = PMx.bumpPlanGen(p);
+        p = PMx.adoptPoint(p, { layer: 2, change: '旧版：第三层换成雨天', resume: 4 }, { overall: true }).plan;
+        p = PMx.adoptPoint(p, { layer: 7, change: '旧版：第八层加一场比试' }, { overall: true }).plan;
+        p = PMx.bumpPlanGen(p);
+        const r = PMx.adoptPoint(p, { layer: 8, change: '新版：第九层接着雨天写' }, { overall: true, minLayer: 6 });
+        p = r.plan;
+        expect(PMx.layerPlan(p, 2).instruction).toBe('旧版：第三层换成雨天');
+        expect(PMx.layerPlan(p, 4).resume).toBe(true);
+        expect(PMx.layerPlan(p, 7).instruction).toBe('');
+        expect(PMx.layerPlan(p, 8).instruction).toBe('新版：第九层接着雨天写');
+        expect(r.replaced.layers.join(',')).toBe('7');
+        // 之后再出全书方案，前面那条旧的照样会被换掉
+        p = PMx.bumpPlanGen(p);
+        p = PMx.adoptPoint(p, { layer: 0, change: '全书新版' }, { overall: true }).plan;
+        expect(PMx.layerPlan(p, 2).instruction).toBe('');
+        expect(PMx.layerPlan(p, 8).instruction).toBe('');
+    });
+});
+
 describe('采用整体方案改写点：改方案后再采用会换掉旧版', () => {
     const PMx = globalThis.NovelImporterPlotMap;
     it('旧版写进去的指令和接回被撤掉，手写的和单独提议的留着', () => {
