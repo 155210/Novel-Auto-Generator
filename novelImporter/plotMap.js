@@ -580,7 +580,14 @@
         return { text: `${head}\n\n${lines.join('\n\n')}`, missing };
     }
 
-    function buildSuggestPrompt(layers, plan, { preference = '', toxicRules = '', protagonist = '', judgeNotes = '', maxChars } = {}) {
+    /** 只从第 fromLayer 层（从 0 数）开始出改写点时，加在要求里的那一条；不限就是空的 */
+    function rangeRule(fromLayer, total) {
+        const from = Math.floor(Number(fromLayer)) || 0;
+        if (from <= 0 || from >= total) return '';
+        return `\n- 这次只改第 ${from + 1} 层到第 ${total} 层：每条改写点的「层」必须在这个范围里。第 1 到第 ${from} 层已经定稿，只当前情看，不要给它们出改写点`;
+    }
+
+    function buildSuggestPrompt(layers, plan, { preference = '', toxicRules = '', protagonist = '', judgeNotes = '', maxChars, fromLayer = 0 } = {}) {
         return `你是网文编辑。下面是一部长篇小说按层整理的剧情地图（每层一句话概括、摘要，标了读者的雷点和涉及的人）。读者想改掉不喜欢的剧情，请找出最值得改的层，给出具体改法。
 ${protagonist ? `\n本书主角是「${protagonist}」。主角自己的感情戏、亲热戏不是雷点。\n` : ''}
 ## 读者的偏好和雷点
@@ -592,14 +599,14 @@ ${mapLinesFit(layers, plan, maxChars).text}
 ## 要求
 - 只挑真正需要改的层，按层号从小到大，最多 30 条
 - 每条写清：从哪层开始改、怎么改（改成什么样）、到第几层可以接回原文
-- 改法要能让后面的剧情顺下去，不要只说「删掉」
+- 改法要能让后面的剧情顺下去，不要只说「删掉」${rangeRule(fromLayer, layers.length)}
 
 ## 输出格式（只输出这个 JSON 数组）
 [{"层": 12, "接回": 15, "原因": "原剧情是什么、为什么要改", "改法": "具体改成什么"}]`;
     }
 
     /** 整体改写：AI 通读全书剧情地图，按用户要求（比如改掉某个底层设定）出新设定和要跟着改的层 */
-    function buildOverallPrompt(layers, plan, { request = '', protagonist = '', prev = null, feedback = [], maxChars } = {}) {
+    function buildOverallPrompt(layers, plan, { request = '', protagonist = '', prev = null, feedback = [], maxChars, fromLayer = 0 } = {}) {
         // prev：上一版方案；feedback：读者对方案提过的意见（按先后，最后一条是这次的）
         const revise = !!(prev && feedback.length);
         const prevText = revise
@@ -617,7 +624,7 @@ ${mapLinesFit(layers, plan, maxChars).text}
 - 先想清楚：原来的设定是什么、改成什么，哪些人物关系、情节动机、后续事件要跟着变，怎样改动最小又前后自洽
 - "新设定"：改动后全书都要遵守、和原文不一样的事实，一条一句，写清楚，比如「奴隶契约改为雇佣契约，双方可以解约」；这些会在正式处理每一层时都带上，原文和它冲突的地方都会被改写
 - "改写点"：原文和新设定冲突、需要具体改法的层，按层号从小到大，最多 40 条；每条写清从哪层开始改、怎么改、到第几层可以接回原文（一直要改就不写接回）
-- 改法要具体到人物和事件，让后面的剧情顺得下去
+- 改法要具体到人物和事件，让后面的剧情顺得下去${rangeRule(fromLayer, layers.length)}
 
 ## 输出格式（只输出这个 JSON）
 {"思路": "100 到 300 字，整体怎么改、为什么这样改", "新设定": ["一条一句"], "改写点": [{"层": 12, "接回": 15, "原因": "原剧情是什么、和新设定哪里冲突", "改法": "具体改成什么"}]}`;
@@ -640,23 +647,24 @@ ${mapLinesFit(layers, plan, maxChars).text}
     }
 
     /** layerCount：这本书一共多少层（给了就把层号超出范围的改写点去掉） */
-    function parseOverallResponse(raw, parseLooseJson, layerCount) {
+    function parseOverallResponse(raw, parseLooseJson, layerCount, minLayer) {
         const j = parseLooseJsonObject(raw, parseLooseJson);
         const str = (v) => String(v ?? '').trim();
         const arr = (v) => (Array.isArray(v) ? v : v ? [v] : []);
         return {
             idea: str(j.思路 ?? j.idea),
             facts: arr(j.新设定 ?? j.facts).map(str).filter(Boolean),
-            points: parseSuggestResponse(JSON.stringify(arr(j.改写点 ?? j.points)), null, layerCount),
+            points: parseSuggestResponse(JSON.stringify(arr(j.改写点 ?? j.points)), null, layerCount, minLayer),
         };
     }
 
     /**
      * layerCount：这本书一共多少层。给了的话，层号超出范围的改写点（AI 编出来的层）不要：
      * 采用以后它会写进一个不存在的层，界面上看不到也删不掉；「接回」超出范围或者不在开始层之后的，当成没写接回。
-     * 返回的数组上带 dropped：去掉了几条。
+     * minLayer（从 0 数）：只要这一层及以后的改写点（用户限定了「从第几层开始」时），前面的不收。
+     * 返回的数组上带 dropped：层号超出范围去掉了几条；early：在 minLayer 之前去掉了几条。
      */
-    function parseSuggestResponse(raw, parseLooseJson, layerCount) {
+    function parseSuggestResponse(raw, parseLooseJson, layerCount, minLayer) {
         const s = String(raw || '');
         const a = s.indexOf('[');
         const b = s.lastIndexOf(']');
@@ -672,11 +680,14 @@ ${mapLinesFit(layers, plan, maxChars).text}
                 change: String(x.改法 ?? x.change ?? '').trim(),
             }))
             .filter((x) => x.change);
-        const list = all
-            .filter((x) => x.layer < total)
+        const min = Math.max(0, Math.floor(Number(minLayer)) || 0);
+        const inBook = all.filter((x) => x.layer < total);
+        const list = inBook
+            .filter((x) => x.layer >= min)
             .map((x) => (x.resume !== null && (x.resume >= total || x.resume < x.layer) ? { ...x, resume: null } : x));
         // 不可枚举：比较、展开、存进规划时它不跟着走
-        Object.defineProperty(list, 'dropped', { value: all.length - list.length, enumerable: false });
+        Object.defineProperty(list, 'dropped', { value: all.length - inBook.length, enumerable: false });
+        Object.defineProperty(list, 'early', { value: inBook.length - list.length, enumerable: false });
         return list;
     }
 
