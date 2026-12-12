@@ -88,6 +88,21 @@
         log: (msg) => console.log(`[NovelImporter] ${msg}`),
     };
 
+    /**
+     * 是不是导出的任务进度：不能只看扩展名。手机上同名文件重复下载会被改成「xx-任务.json 8」「xx.json(1)」这类名字，
+     * 只认 .json 结尾的话会被当成小说正文读进来（整个 JSON 变成上千万字、0 层）。小说正文不会以 { 开头，再看一眼开头。
+     */
+    async function isTaskFile(file) {
+        if (/\.epub$/i.test(file.name)) return false;
+        if (/\.json/i.test(file.name)) return true;
+        try {
+            const head = await file.slice(0, 64).text();
+            return head.replace(/^\uFEFF/, '').trimStart().startsWith('{');
+        } catch (e) {
+            return false;
+        }
+    }
+
     function sharedOpenDB() {
         return new Promise((resolve, reject) => {
             if (Shared.db) return resolve(Shared.db);
@@ -2809,6 +2824,8 @@ onmessage = async (e) => {
         // （正在跑或排队的也一样：以前要先停下才能换，现在直接另开一本）
         const had = State.engine ? State.engine.results.filter((r) => r && r.status === 'done').length : 0;
         if (had || isBusy()) return hub.addBook(file);
+        // 选成了导出的任务进度（文件名可能被手机改得不以 .json 结尾）：按任务进度导入，别当正文读
+        if (await isTaskFile(file)) return importTask(file);
         let text;
         let images = [];
         try {
@@ -10816,7 +10833,7 @@ button.nim-step:hover{background:var(--surface2);}
         const inst = draftInstance();
         await openBook(inst.id);
         if (Hub.shownId !== inst.id) return;
-        if (/\.json$/i.test(file.name)) await inst.importTask(file);
+        if (await isTaskFile(file)) await inst.importTask(file);
         else await inst.onNovelFile(file);
         renderStrip();
     }
