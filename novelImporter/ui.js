@@ -375,6 +375,31 @@
         return !!(await getExportDir());
     }
 
+    /**
+     * 角色卡名 -> 小说文件夹名 的对照，存在 localStorage 里给别的脚本读（同一个酒馆页面）：
+     * 酒馆助手脚本「聊天记录导出」用它把 TXT/EPUB 存进当前角色卡对应的那本小说的文件夹。
+     * 角色卡名默认就是小说名，改过卡名的书靠这份对照才能找对文件夹。
+     */
+    const FOLDER_MAP_KEY = 'nim-export-folders';
+    function rememberNovelFolder() {
+        if (!State.fileName) return;
+        try {
+            const folder = novelFolderName();
+            const map = JSON.parse(localStorage.getItem(FOLDER_MAP_KEY) || '{}') || {};
+            const names = [State.meta && State.meta.cardName, baseName()].map((n) => String(n || '').trim()).filter(Boolean);
+            if (names.every((n) => map[n] === folder)) return;
+            for (const n of names) {
+                delete map[n]; // 删了再加，排到最后，下面超量时先丢最久没用的
+                map[n] = folder;
+            }
+            const keys = Object.keys(map);
+            for (const k of keys.slice(0, Math.max(0, keys.length - 300))) delete map[k];
+            localStorage.setItem(FOLDER_MAP_KEY, JSON.stringify(map));
+        } catch (e) {
+            /* 存不了就算了，那边按角色卡名找 */
+        }
+    }
+
     /** 小说名当文件夹名：去掉系统不让用的字符 */
     function novelFolderName() {
         const s = baseName()
@@ -1716,6 +1741,7 @@ onmessage = async (e) => {
             });
             State.saved = true;
             saveFailAt = 0;
+            rememberNovelFolder();
             return true;
         } catch (e) {
             const msg = (e && e.message) || String(e);

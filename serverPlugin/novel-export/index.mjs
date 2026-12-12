@@ -6,7 +6,7 @@
  *
  * 安装：把这个文件放到 SillyTavern/plugins/novel-export/index.mjs，
  *       config.yaml 里 enableServerPlugins: true，重启酒馆。
- * 只写 .json / .jsonl / .txt，文件夹名和文件名里的路径符号会被换掉，不会写到小说文件夹外面。
+ * 只写 .json / .jsonl / .txt / .epub，文件夹名和文件名里的路径符号会被换掉，不会写到小说文件夹外面。
  * 主文件夹是网页那边填的，所以这里再把一道关：不能选在酒馆自己的目录里、系统目录里，
  * 路径里也不能有点开头的隐藏文件夹（~/.ssh、~/.config 这类）。不然任何能登录酒馆的页面脚本
  * 都能借这个插件改写酒馆的数据文件（settings.json、别的用户的聊天和角色卡）。
@@ -15,8 +15,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const VERSION = 1;
-const ALLOWED_EXT = new Set(['.json', '.jsonl', '.txt']);
+// 2：能写 .epub（二进制，网页那边用 base64 传过来）
+const VERSION = 2;
+const ALLOWED_EXT = new Set(['.json', '.jsonl', '.txt', '.epub']);
+/** 二进制文件只认这些扩展名，文本文件照旧按 utf8 写 */
+const BINARY_EXT = new Set(['.epub']);
 
 function defaultRoot() {
     const sd = '/storage/emulated/0';
@@ -123,13 +126,18 @@ export async function init(router) {
             const b = req.body || {};
             const root = resolveRoot(b.root);
             const name = safePart(b.name, 'export.txt');
-            if (!ALLOWED_EXT.has(path.extname(name).toLowerCase())) throw new Error(`只能存 .json / .jsonl / .txt：${name}`);
+            const ext = path.extname(name).toLowerCase();
+            if (!ALLOWED_EXT.has(ext)) throw new Error(`只能存 .json / .jsonl / .txt / .epub：${name}`);
             if (typeof b.content !== 'string') throw new Error('没有内容');
+            const isBinary = b.encoding === 'base64';
+            if (BINARY_EXT.has(ext) && !isBinary) throw new Error(`${ext} 要用 base64 传`);
+            if (isBinary && !BINARY_EXT.has(ext)) throw new Error(`只有 .epub 能用 base64 传：${name}`);
             const dir = path.join(root, safePart(b.folder, '小说'));
             const file = path.join(dir, name);
             if (path.dirname(file) !== dir || !dir.startsWith(root + path.sep)) throw new Error('路径不对');
             fs.mkdirSync(dir, { recursive: true });
-            fs.writeFileSync(file, b.content, 'utf8');
+            if (isBinary) fs.writeFileSync(file, Buffer.from(b.content, 'base64'));
+            else fs.writeFileSync(file, b.content, 'utf8');
             res.json({ ok: true, path: file });
         } catch (e) {
             res.status(400).json({ ok: false, error: hint(e) });
