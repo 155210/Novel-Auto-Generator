@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.7.8';
+    const VERSION = '1.7.9';
 
     // ============================================
     // 默认配置
@@ -3159,11 +3159,13 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
      * 把旧聊天里柏宝绘画的图搬到新导入的聊天里（按层对上楼层）。
      * - 正文里能找到 tag 前面那一段：原样放回那一段后面（没改过的段落）
      * - 找不到（这段改过了）：opts.changed !== false 时按在这一层里的大概位置放，否则不搬
+     * - opts.manual {key: 那段原文}：用户手动选的位置，放在新楼层里这段后面（空串 = 这层开头），优先于大概位置；key 见 approxList[].key
      * 图片文件不动，只把 tag 和 extra.bbiImage 里的路径搬过去；柏宝绘按 tag 原文哈希找图，所以照样能显示。
      * @returns {{chat, stats:{layers, tags, images, exact, approx, dropped}}}
      */
     function carryBbiImages(newChat, oldChat, opts = {}) {
         const allowApprox = opts.changed !== false;
+        const manual = opts.manual || {};
         const isFloor = (m) => m && typeof m.mes === 'string' && !m.is_user && !m.is_system;
         const oldFloors = (oldChat || []).filter(isFloor);
         const byLayer = new Map();
@@ -3172,7 +3174,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             if (Number.isInteger(l) && !byLayer.has(l)) byLayer.set(l, m);
         }
         const useOrder = !byLayer.size;
-        const stats = { layers: 0, tags: 0, images: 0, exact: 0, approx: 0, dropped: 0, approxList: [], droppedList: [] };
+        const stats = { layers: 0, tags: 0, images: 0, exact: 0, approx: 0, manual: 0, dropped: 0, approxList: [], droppedList: [] };
         let floorNo = 0;
         const chat = (newChat || []).map((msg) => {
             if (!isFloor(msg)) return msg;
@@ -3189,41 +3191,59 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const inserts = new Map(); // 行号 -> [slot]（插在这一行后面；-1 表示最前面）
             let last = -1;
             let carried = 0;
-            for (const s of slots) {
+            const layerKey = Number.isInteger(layer) && !useOrder ? `L${layer}` : `F${myNo}`;
+            // 手动选的位置：存的是「放在哪段后面」那段的原文（空串 = 这层开头），正文重新处理过行号变了也能找回来
+            const findLine = (norm) => {
+                if (!norm) return textIdx.length ? textIdx[0] - 1 : -1;
+                const j = norms.indexOf(norm);
+                return j >= 0 ? j : -2;
+            };
+            const choices = () => textIdx.map((i) => lines[i].trim());
+            slots.forEach((s, slotNo) => {
+                const key = `${layerKey}#${slotNo}`;
                 let at = -2;
                 if (!s.anchor) at = textIdx.length ? textIdx[0] - 1 : -1;
                 else {
                     for (let j = Math.max(0, last); j < lines.length; j++) if (norms[j] === s.anchor) { at = j; break; }
                     if (at === -2) for (let j = 0; j < lines.length; j++) if (norms[j] === s.anchor) { at = j; break; }
                 }
+                const pick = at < -1 && Object.prototype.hasOwnProperty.call(manual, key) ? findLine(carryNorm(manual[key])) : -2;
+                const base = { key, layer: Number.isInteger(layer) ? layer : null, floor: myNo, images: s.entries.length, oldBefore: s.beforeText, oldAfter: s.afterText, percent: Math.round(s.ratio * 100) };
+                const listIt = (how) => {
+                    const nextIdx = textIdx.find((x) => x > at);
+                    stats.approxList.push({
+                        ...base,
+                        manual: how === 'manual',
+                        newBefore: at >= 0 ? lines[at].trim() : '',
+                        newAfter: nextIdx !== undefined ? lines[nextIdx].trim() : '',
+                        choices: choices(),
+                        // 现在放在第几段后面（-1 = 这层开头）
+                        pos: textIdx.filter((x) => x <= at).length - 1,
+                    });
+                };
                 if (at >= -1) stats.exact++;
-                else if (allowApprox && textIdx.length) {
+                else if (pick >= -1) {
+                    at = pick;
+                    stats.approx++;
+                    stats.manual++;
+                    listIt('manual');
+                } else if (allowApprox && textIdx.length) {
                     const k = Math.min(textIdx.length - 1, Math.max(0, Math.round(s.ratio * textIdx.length) - 1));
                     at = Math.max(textIdx[k], last);
                     stats.approx++;
-                    const nextIdx = textIdx.find((x) => x > at);
-                    stats.approxList.push({
-                        layer: Number.isInteger(layer) ? layer : null,
-                        floor: myNo,
-                        images: s.entries.length,
-                        oldBefore: s.beforeText,
-                        oldAfter: s.afterText,
-                        newBefore: at >= 0 ? lines[at].trim() : '',
-                        newAfter: nextIdx !== undefined ? lines[nextIdx].trim() : '',
-                        percent: Math.round(s.ratio * 100),
-                    });
+                    listIt('auto');
                 } else {
                     stats.dropped++;
-                    stats.droppedList.push({ layer: Number.isInteger(layer) ? layer : null, floor: myNo, images: s.entries.length, oldBefore: s.beforeText, oldAfter: s.afterText });
-                    continue;
+                    stats.droppedList.push({ ...base, choices: textIdx.length ? choices() : [] });
+                    return;
                 }
-                last = Math.max(last, at);
+                if (pick < -1) last = Math.max(last, at);
                 if (!inserts.has(at)) inserts.set(at, []);
                 inserts.get(at).push(s);
                 carried++;
                 stats.tags++;
                 stats.images += s.entries.length;
-            }
+            });
             if (!carried) return msg;
             stats.layers++;
             const PH = '\u0000BBI';
