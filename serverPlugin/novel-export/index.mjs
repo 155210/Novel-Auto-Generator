@@ -17,7 +17,8 @@ import path from 'node:path';
 
 // 2：能写 .epub（二进制，网页那边用 base64 传过来）
 // 3：二进制可以分块传（几百 MB 的带图 EPUB 一次传不过来：浏览器的字符串和酒馆的请求体都有上限）
-const VERSION = 3;
+// 4：二进制可以直接传原始字节（/save-raw），不转 base64、不包 JSON，手机上快得多
+const VERSION = 4;
 const ALLOWED_EXT = new Set(['.json', '.jsonl', '.txt', '.epub']);
 /** 二进制文件只认这些扩展名，文本文件照旧按 utf8 写 */
 const BINARY_EXT = new Set(['.epub']);
@@ -122,6 +123,48 @@ export async function init(router) {
         }
     });
 
+    /**
+     * 原始字节直接写（第 4 版起）：参数放在网址上，请求体就是这一块文件本身（Content-Type: application/octet-stream），
+     * 边收边写进临时文件，不经过 JSON 和 base64。分块规则和 /save 的 chunk 一样。
+     */
+    router.post('/save-raw', (req, res) => {
+        const fail = (e) => {
+            if (!res.headersSent) res.status(400).json({ ok: false, error: hint(e) });
+        };
+        try {
+            const q = req.query || {};
+            const root = resolveRoot(q.root);
+            const name = safePart(q.name, 'export.epub');
+            if (!BINARY_EXT.has(path.extname(name).toLowerCase())) throw new Error(`只有 .epub 能这样传：${name}`);
+            const dir = path.join(root, safePart(q.folder, '小说'));
+            const file = path.join(dir, name);
+            if (path.dirname(file) !== dir || !dir.startsWith(root + path.sep)) throw new Error('路径不对');
+            fs.mkdirSync(dir, { recursive: true });
+            const { part, offset } = partFor(dir, name, q.id, q.offset);
+            const ws = fs.createWriteStream(part, { flags: offset === 0 ? 'w' : 'a' });
+            let n = 0;
+            req.on('data', (c) => (n += c.length));
+            req.on('error', (e) => {
+                ws.destroy();
+                fail(e);
+            });
+            ws.on('error', fail);
+            ws.on('finish', () => {
+                try {
+                    const got = offset + n;
+                    if (q.final !== '1') return res.json({ ok: true, received: got });
+                    res.json(finishPart(part, file, got, Number(q.size)));
+                } catch (e) {
+                    fail(e);
+                }
+            });
+            req.pipe(ws);
+        } catch (e) {
+            req.resume(); // 请求体丢掉，不然连接一直挂着
+            fail(e);
+        }
+    });
+
     router.post('/save', (req, res) => {
         try {
             const b = req.body || {};
@@ -152,20 +195,15 @@ export async function init(router) {
     });
 }
 
-/**
- * 分块写：先写进同一文件夹里的隐藏临时文件（.文件名.编号.part），一块块按顺序接上，
- * 最后一块到了、总大小对上了才改成正式文件名。中途断了不会留下半个 EPUB 冒充完整的。
- * chunk：{ id, offset（这块从第几个字节开始）, final（是不是最后一块）, size（最后一块带上总大小） }
- */
-function saveChunk(dir, file, name, chunk, buf) {
-    const id = String(chunk.id || '');
+/** 分块的临时文件：校验编号和位置，位置不是 0 时临时文件必须正好已经有 offset 个字节 */
+function partFor(dir, name, idRaw, offsetRaw) {
+    const id = String(idRaw || '');
     if (!/^[a-z0-9]{6,40}$/i.test(id)) throw new Error('分块编号不对');
-    const offset = Number(chunk.offset);
+    const offset = Number(offsetRaw);
     if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('分块位置不对');
     const part = path.join(dir, `.${name}.${id}.part`);
     if (path.dirname(part) !== dir) throw new Error('路径不对');
-    if (offset === 0) fs.writeFileSync(part, buf);
-    else {
+    if (offset > 0) {
         let have = -1;
         try {
             have = fs.statSync(part).size;
@@ -173,11 +211,26 @@ function saveChunk(dir, file, name, chunk, buf) {
             /* 临时文件没了 */
         }
         if (have !== offset) throw new Error(`分块接不上（已收到 ${have < 0 ? 0 : have} 字节，这块从 ${offset} 开始），请重新导出`);
-        fs.appendFileSync(part, buf);
     }
+    return { part, offset };
+}
+
+/**
+ * 分块写：先写进同一文件夹里的隐藏临时文件（.文件名.编号.part），一块块按顺序接上，
+ * 最后一块到了、总大小对上了才改成正式文件名。中途断了不会留下半个 EPUB 冒充完整的。
+ * chunk：{ id, offset（这块从第几个字节开始）, final（是不是最后一块）, size（最后一块带上总大小） }
+ */
+function saveChunk(dir, file, name, chunk, buf) {
+    const { part, offset } = partFor(dir, name, chunk.id, chunk.offset);
+    if (offset === 0) fs.writeFileSync(part, buf);
+    else fs.appendFileSync(part, buf);
     const got = offset + buf.length;
     if (!chunk.final) return { ok: true, received: got };
-    const want = Number(chunk.size);
+    return finishPart(part, file, got, Number(chunk.size));
+}
+
+/** 最后一块到了：总大小对上才改成正式文件名，对不上删掉临时文件 */
+function finishPart(part, file, got, want) {
     if (!got || (Number.isSafeInteger(want) && want !== got)) {
         try {
             fs.unlinkSync(part);
