@@ -16,7 +16,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 // 2：能写 .epub（二进制，网页那边用 base64 传过来）
-const VERSION = 2;
+// 3：二进制可以分块传（几百 MB 的带图 EPUB 一次传不过来：浏览器的字符串和酒馆的请求体都有上限）
+const VERSION = 3;
 const ALLOWED_EXT = new Set(['.json', '.jsonl', '.txt', '.epub']);
 /** 二进制文件只认这些扩展名，文本文件照旧按 utf8 写 */
 const BINARY_EXT = new Set(['.epub']);
@@ -136,13 +137,57 @@ export async function init(router) {
             const file = path.join(dir, name);
             if (path.dirname(file) !== dir || !dir.startsWith(root + path.sep)) throw new Error('路径不对');
             fs.mkdirSync(dir, { recursive: true });
-            if (isBinary) fs.writeFileSync(file, Buffer.from(b.content, 'base64'));
-            else fs.writeFileSync(file, b.content, 'utf8');
+            if (isBinary && b.chunk) return res.json(saveChunk(dir, file, name, b.chunk, Buffer.from(b.content, 'base64')));
+            if (isBinary) {
+                const buf = Buffer.from(b.content, 'base64');
+                if (!buf.length) throw new Error('收到的内容是空的（文件太大的话请更新导出脚本，改用分块传）');
+                fs.writeFileSync(file, buf);
+                return res.json({ ok: true, path: file, size: buf.length });
+            }
+            fs.writeFileSync(file, b.content, 'utf8');
             res.json({ ok: true, path: file });
         } catch (e) {
             res.status(400).json({ ok: false, error: hint(e) });
         }
     });
+}
+
+/**
+ * 分块写：先写进同一文件夹里的隐藏临时文件（.文件名.编号.part），一块块按顺序接上，
+ * 最后一块到了、总大小对上了才改成正式文件名。中途断了不会留下半个 EPUB 冒充完整的。
+ * chunk：{ id, offset（这块从第几个字节开始）, final（是不是最后一块）, size（最后一块带上总大小） }
+ */
+function saveChunk(dir, file, name, chunk, buf) {
+    const id = String(chunk.id || '');
+    if (!/^[a-z0-9]{6,40}$/i.test(id)) throw new Error('分块编号不对');
+    const offset = Number(chunk.offset);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('分块位置不对');
+    const part = path.join(dir, `.${name}.${id}.part`);
+    if (path.dirname(part) !== dir) throw new Error('路径不对');
+    if (offset === 0) fs.writeFileSync(part, buf);
+    else {
+        let have = -1;
+        try {
+            have = fs.statSync(part).size;
+        } catch (e) {
+            /* 临时文件没了 */
+        }
+        if (have !== offset) throw new Error(`分块接不上（已收到 ${have < 0 ? 0 : have} 字节，这块从 ${offset} 开始），请重新导出`);
+        fs.appendFileSync(part, buf);
+    }
+    const got = offset + buf.length;
+    if (!chunk.final) return { ok: true, received: got };
+    const want = Number(chunk.size);
+    if (!got || (Number.isSafeInteger(want) && want !== got)) {
+        try {
+            fs.unlinkSync(part);
+        } catch (e) {
+            /* 删不掉也不影响 */
+        }
+        throw new Error(`大小对不上（应该 ${want} 字节，收到 ${got} 字节），请重新导出`);
+    }
+    fs.renameSync(part, file);
+    return { ok: true, path: file, size: got };
 }
 
 /** Termux 没授权存储时给个能照着做的提示 */
