@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.7.9';
+    const VERSION = '1.8.0';
 
     // ============================================
     // 默认配置
@@ -6473,8 +6473,148 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         return out;
     }
 
+    // ============================================
+    // 多卷小说：一次选多个分卷文件，按卷号排好再合成一本
+    // ============================================
+
+    /** 中文数字转阿拉伯数字：三、十二、一百零五，也认逐位写的「一二」 */
+    function parseCnNumber(s) {
+        s = String(s || '');
+        if (s && !/[十百千万]/.test(s) && [...s].every((ch) => ch in CN_DIGIT)) return Number([...s].map((ch) => CN_DIGIT[ch]).join(''));
+        return cnToInt(s);
+    }
+
+    const volNum = (s) => (/^[\d.]+$/.test(s) ? Number(s) : parseCnNumber(s));
+    const VOL_CN = '[零〇一二两三四五六七八九十百千]+';
+
+    /**
+     * 从分卷文件名里认卷号：「八男？别闹了！ 01.epub」「29.epub」「第十二卷」「Vol.3」「卷五」「03（上）」。
+     * 全角数字按半角算。返回 { base, num, sub, label }：num 认不出是 NaN；sub 是上中下 / 前后篇的先后（0 没有）
+     */
+    function volumeInfo(fileName) {
+        const raw = String(fileName || '');
+        const base = raw.replace(/\.(txt|epub|rar|zip|7z)$/i, '');
+        let s = base.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/．/g, '.');
+        // 手机重复下载会在后面加「(1)」：前面还有别的数字时才去掉，不然它可能就是卷号
+        const dup = /\s*[(（]\d{1,2}[)）]\s*$/;
+        if (dup.test(s) && /\d/.test(s.replace(dup, ''))) s = s.replace(dup, '');
+        let sub = 0;
+        const subM = /(?:^|[\s_\-—·(（[【])(上|中|下|前|后|後)(?:卷|册|冊|篇|部|集)?[)）\]】]?\s*$/.exec(s) || /(上|中|下|前|后|後)(?:卷|册|冊|篇|部)/.exec(s);
+        if (subM) sub = { 上: 1, 前: 1, 中: 2, 下: 3, 后: 3, 後: 3 }[subM[1]];
+        let num = NaN;
+        const pats = [
+            new RegExp(`第\\s*(\\d+(?:\\.\\d+)?|${VOL_CN})\\s*[卷册冊部集本季辑輯]`),
+            /(?:vol(?:ume)?|v)\s*\.?\s*(\d+(?:\.\d+)?)/i,
+            new RegExp(`[卷册冊]\\s*(\\d+(?:\\.\\d+)?|${VOL_CN})(?![\\d章节話话回])`),
+        ];
+        for (const p of pats) {
+            const m = p.exec(s);
+            if (m) {
+                num = volNum(m[1]);
+                if (Number.isFinite(num)) break;
+            }
+        }
+        if (!Number.isFinite(num)) {
+            // 没写「第X卷」：取最后一个数字（书名里自带的数字在前面，卷号一般在最后）
+            const all = s.match(/\d+(?:\.\d+)?/g);
+            if (all) num = Number(all[all.length - 1]);
+        }
+        const label = Number.isFinite(num) ? `第 ${num} 卷${sub ? `（${['', '上', '中', '下'][sub]}）` : ''}` : sub ? ['', '上', '中', '下'][sub] : '';
+        return { base, num, sub, label };
+    }
+
+    const volCollator = typeof Intl !== 'undefined' && Intl.Collator ? new Intl.Collator('zh', { numeric: true, sensitivity: 'base' }) : null;
+    function naturalCompare(a, b) {
+        const na = String(a).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+        const nb = String(b).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+        return volCollator ? volCollator.compare(na, nb) : na < nb ? -1 : na > nb ? 1 : 0;
+    }
+
+    /** 分卷排序：认出卷号的按卷号（同号再按上中下），认不出的放最后按文件名自然排序（10 排在 9 后面） */
+    function sortVolumes(items, getName = (x) => (x && typeof x === 'object' ? x.name : x)) {
+        return items
+            .map((it, i) => ({ it, i, name: String(getName(it) || ''), info: volumeInfo(getName(it)) }))
+            .sort((a, b) => {
+                const ha = Number.isFinite(a.info.num);
+                const hb = Number.isFinite(b.info.num);
+                if (ha !== hb) return ha ? -1 : 1;
+                if (ha && a.info.num !== b.info.num) return a.info.num - b.info.num;
+                if (a.info.sub !== b.info.sub) return a.info.sub - b.info.sub;
+                return naturalCompare(a.name, b.name) || a.i - b.i;
+            })
+            .map((x) => x.it);
+    }
+
+    /** 卷号检查：重复的卷号、中间缺的卷号（最多列 1000 个） */
+    function checkVolumes(names) {
+        const nums = names.map((n) => volumeInfo(n)).filter((v) => Number.isFinite(v.num) && Number.isInteger(v.num));
+        const seen = new Map();
+        for (const v of names.map((n) => volumeInfo(n))) {
+            if (!Number.isFinite(v.num)) continue;
+            const k = `${v.num}|${v.sub}`;
+            seen.set(k, (seen.get(k) || 0) + 1);
+        }
+        const dup = [...seen.entries()].filter(([, c]) => c > 1).map(([k]) => Number(k.split('|')[0]));
+        const ints = [...new Set(nums.map((v) => v.num))].sort((a, b) => a - b);
+        const missing = [];
+        if (ints.length >= 2) {
+            for (let n = ints[0] + 1; n < ints[ints.length - 1] && missing.length < 1000; n++) if (!ints.includes(n)) missing.push(n);
+        }
+        return { duplicates: [...new Set(dup)], missing, unknown: names.filter((n) => !Number.isFinite(volumeInfo(n).num)).length };
+    }
+
+    /** 几卷合成一本时的书名：去掉卷号后出现最多的那个名字（「29.epub」这种光秃秃的不算） */
+    function volumeBookName(names) {
+        const count = new Map();
+        for (const n of names) {
+            const t = volumeInfo(n)
+                .base.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+                .replace(new RegExp(`第\\s*(\\d+(?:\\.\\d+)?|${VOL_CN})\\s*[卷册冊部集本季辑輯]`, 'g'), '')
+                .replace(/(?:vol(?:ume)?|v)\s*\.?\s*\d+(?:\.\d+)?/gi, '')
+                .replace(/\s*[(（]\d{1,2}[)）]\s*$/, '')
+                .replace(/[(（[【]?(?:上|中|下)(?:卷|册|篇)?[)）\]】]?\s*$/, '')
+                .replace(/\d+(?:\.\d+)?\s*$/, '')
+                .replace(/[\s_\-—·.,，、:：]+$/, '')
+                .trim();
+            if (t && !/^\d*$/.test(t)) count.set(t, (count.get(t) || 0) + 1);
+        }
+        let best = '';
+        let bestN = 0;
+        for (const [t, c] of count) if (c > bestN) [best, bestN] = [t, c];
+        if (best) return best;
+        const infos = names.map((n) => volumeInfo(n));
+        const nums = infos.map((v) => v.num).filter(Number.isFinite);
+        if (nums.length) return nums.length > 1 ? `小说 第${Math.min(...nums)}-${Math.max(...nums)}卷` : `小说 第${nums[0]}卷`;
+        const first = (infos[0] && infos[0].base) || '小说';
+        return names.length > 1 ? `${first}等${names.length}卷` : first;
+    }
+
+    /** 把几卷读出来的正文接成一本：插图编号顺延，〔插图N〕跟着改，不会撞号 */
+    function mergeVolumeTexts(parts) {
+        let text = '';
+        const images = [];
+        let off = 0;
+        for (const p of parts) {
+            let t = String((p && p.text) || '');
+            const imgs = (p && p.images) || [];
+            if (off) t = t.replace(/〔插图(\d+)〕/g, (_, n) => `〔插图${Number(n) + off}〕`);
+            for (const im of imgs) images.push({ ...im, id: Number(im.id) + off });
+            off = Math.max(off, ...images.map((im) => Number(im.id) || 0));
+            t = t.replace(/^\s+|\s+$/g, '');
+            if (!t) continue;
+            text = text ? `${text}\n\n${t}` : t;
+        }
+        return { text, images };
+    }
+
     root.NovelImporterCore = {
         VERSION,
+        parseCnNumber,
+        volumeInfo,
+        sortVolumes,
+        checkVolumes,
+        volumeBookName,
+        mergeVolumeTexts,
         DEFAULT_SETTINGS,
         DEFAULT_CHAPTER_REGEX,
         LEGACY_CHAPTER_REGEXES: [LEGACY_CHAPTER_REGEX_1],

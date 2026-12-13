@@ -3074,3 +3074,49 @@ describe('1.7.3 检查出来的问题', () => {
         expect(C.aliasTargetOf({ ...C.DEFAULT_SETTINGS, aliasMode: 'custom' })).toBe('{{user}}');
     });
 });
+
+describe('多卷小说：认卷号、排序、合并', () => {
+    it('认出各种写法的卷号，全角数字和中文数字也认', () => {
+        expect(C.volumeInfo('八男？别闹了！ 01.epub').num).toBe(1);
+        expect(C.volumeInfo('八男？别闹了！ ０９.epub').num).toBe(9);
+        expect(C.volumeInfo('29.epub').num).toBe(29);
+        expect(C.volumeInfo('某书 第十二卷.txt').num).toBe(12);
+        expect(C.volumeInfo('某书 第一百零五卷.txt').num).toBe(105);
+        expect(C.volumeInfo('Book Vol.3.epub').num).toBe(3);
+        expect(C.volumeInfo('86 卷五.txt').num).toBe(5);
+        expect(C.volumeInfo('书 05 (1).epub').num).toBe(5);
+        expect(C.volumeInfo('05.5.epub').num).toBe(5.5);
+        expect(C.volumeInfo('书 03（下）.epub').num).toBe(3);
+        expect(C.volumeInfo('书 03（下）.epub').sub).toBe(3);
+        expect(Number.isFinite(C.volumeInfo('无编号.txt').num)).toBe(false);
+    });
+
+    it('10 排在 9 后面；带书名的和光秃秃的卷号混在一起也按卷号排，认不出的放最后', () => {
+        const names = ['30.epub', '八男？别闹了！ 10.epub', '无编号.txt', '29.epub', '八男？别闹了！ 02.epub', '八男？别闹了！ ０９.epub', '八男？别闹了！ 01.epub', '书 03（下）.epub', '书 03（上）.epub'];
+        expect(C.sortVolumes(names)).toEqual(['八男？别闹了！ 01.epub', '八男？别闹了！ 02.epub', '书 03（上）.epub', '书 03（下）.epub', '八男？别闹了！ ０９.epub', '八男？别闹了！ 10.epub', '29.epub', '30.epub', '无编号.txt']);
+        // 文件对象按 name 排，不改原数组
+        const files = [{ name: 'a 2.txt' }, { name: 'a 1.txt' }];
+        expect(C.sortVolumes(files).map((f) => f.name)).toEqual(['a 1.txt', 'a 2.txt']);
+        expect(files[0].name).toBe('a 2.txt');
+    });
+
+    it('查出重复和缺的卷，书名取去掉卷号后最常见的', () => {
+        const chk = C.checkVolumes(['a 01.epub', 'a 02.epub', 'a 05.epub', 'a 02 (1).epub']);
+        expect(chk.duplicates).toEqual([2]);
+        expect(chk.missing).toEqual([3, 4]);
+        expect(chk.unknown).toBe(0);
+        expect(C.volumeBookName(['29.epub', '八男？别闹了！ 01.epub', '八男？别闹了！ 02.epub'])).toBe('八男？别闹了！');
+        expect(C.volumeBookName(['某书 第三卷.epub', '某书 第十二卷.epub'])).toBe('某书');
+        expect(C.volumeBookName(['29.epub', '30.epub'])).toBe('小说 第29-30卷');
+    });
+
+    it('合并时插图编号顺延，正文里的〔插图N〕跟着改', () => {
+        const r = C.mergeVolumeTexts([
+            { text: '第一卷\n〔插图1〕', images: [{ id: 1, name: 'a' }] },
+            { text: '第二卷\n〔插图1〕\n〔插图2〕', images: [{ id: 1 }, { id: 2 }] },
+            { text: '第三卷', images: [] },
+        ]);
+        expect(r.text).toBe('第一卷\n〔插图1〕\n\n第二卷\n〔插图2〕\n〔插图3〕\n\n第三卷');
+        expect(r.images.map((im) => im.id)).toEqual([1, 2, 3]);
+    });
+});

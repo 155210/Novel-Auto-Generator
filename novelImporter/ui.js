@@ -93,6 +93,7 @@
      * 只认 .json 结尾的话会被当成小说正文读进来（整个 JSON 变成上千万字、0 层）。小说正文不会以 { 开头，再看一眼开头。
      */
     async function isTaskFile(file) {
+        if (file && file.volumes) return false;
         if (/\.epub$/i.test(file.name)) return false;
         if (/\.json/i.test(file.name)) return true;
         try {
@@ -101,6 +102,166 @@
         } catch (e) {
             return false;
         }
+    }
+
+    // ============================================
+    // 多卷小说：一次选了好几个文件，弹出来按卷号排好，能拖动 / ↑↓ 调整，确认后合成一本书
+    // ============================================
+
+    const isNovelFileName = (name) => /\.(txt|epub)$/i.test(name);
+    const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+    /**
+     * files：一次选中的多个文件。只有一个就直接返回它；多个就弹窗让人确认顺序，
+     * 返回 { name, volumes: [File...] }（当成一本书读），取消返回 null
+     */
+    function pickVolumes(files, host) {
+        const say = (msg, type = 'info') => (window.toastr && window.toastr[type] ? window.toastr[type](msg) : console.log(`[NovelImporter] ${msg}`));
+        const list = Array.from(files || []);
+        const ok = list.filter((f) => isNovelFileName(f.name));
+        const skipped = list.filter((f) => !isNovelFileName(f.name));
+        if (skipped.length) {
+            const packed = skipped.filter((f) => /\.(rar|zip|7z)$/i.test(f.name)).length;
+            say(`多选时只合并 TXT 和 EPUB，跳过了 ${skipped.length} 个${packed ? '（RAR / ZIP 压缩包要先解压，再选里面的 TXT 或 EPUB）' : ''}：${skipped.map((f) => f.name).join('、')}`, 'warning');
+        }
+        if (!ok.length) return Promise.resolve(null);
+        if (ok.length === 1) return Promise.resolve(ok[0]);
+        const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+        let order = C.sortVolumes(ok);
+        const box = document.createElement('div');
+        box.className = 'nim-sheet nim-vol';
+        box.innerHTML = `<div class="nim-sheet-box" role="dialog" aria-label="合并多卷">
+  <div class="nim-sheet-head"><b>把 ${ok.length} 卷合成一本书</b><button type="button" class="nim-icon-btn" data-vol="cancel" title="关闭">✕</button></div>
+  <div class="nim-sheet-body">
+    <label class="nim-vol-name"><span class="nim-muted">书名</span><input type="text" class="nim-input" data-vol="name" value="${esc(C.volumeBookName(ok.map((f) => f.name)))}"></label>
+    <div class="nim-muted">已按文件名里的卷号排好（01、02…10，全角数字、「第十二卷」「Vol.3」都认）。顺序不对就按住左边 ≡ 拖动，或点 ↑ ↓。从上到下接成一整本，书架上只有这一本。</div>
+    <div class="nim-vol-warn" data-vol="warn" hidden></div>
+    <div class="nim-vol-list" data-vol="list"></div>
+  </div>
+  <div class="nim-sheet-foot"><button type="button" class="nim-btn ghost sm" data-vol="auto">按卷号重排</button><button type="button" class="nim-btn ghost sm" data-vol="rev">倒过来</button><span class="nim-grow-sp"></span><button type="button" class="nim-btn" data-vol="cancel">取消</button><button type="button" class="nim-btn primary" data-vol="ok">合并导入</button></div>
+</div>`;
+        (host || document.body).appendChild(box);
+        const listEl = box.querySelector('[data-vol="list"]');
+        const render = () => {
+            listEl.innerHTML = order
+                .map((f, i) => {
+                    const v = C.volumeInfo(f.name);
+                    return `<div class="nim-vol-row" data-i="${i}">
+  <span class="nim-vol-handle" title="按住拖动" aria-label="拖动">≡</span>
+  <span class="nim-vol-idx">${i + 1}</span>
+  <span class="nim-vol-main"><span class="nim-vol-file">${esc(f.name)}</span><span class="nim-vol-meta ${v.label ? '' : 'bad'}">${v.label ? esc(v.label) : '没认出卷号'} · ${fmtSize(f.size || 0)}</span></span>
+  <button type="button" class="nim-icon-btn sm" data-mv="-1" title="上移" aria-label="上移" ${i ? '' : 'disabled'}>↑</button>
+  <button type="button" class="nim-icon-btn sm" data-mv="1" title="下移" aria-label="下移" ${i < order.length - 1 ? '' : 'disabled'}>↓</button>
+  <button type="button" class="nim-icon-btn sm" data-rm title="这卷不要" aria-label="移除">✕</button>
+</div>`;
+                })
+                .join('');
+            const chk = C.checkVolumes(order.map((f) => f.name));
+            const warns = [];
+            if (chk.duplicates.length) warns.push(`卷号重复：第 ${chk.duplicates.join('、')} 卷，看看是不是同一卷下了两次`);
+            if (chk.missing.length) {
+                // 连着的缺卷写成一段：3-8、11-28
+                const runs = [];
+                for (const n of chk.missing) {
+                    const last = runs[runs.length - 1];
+                    if (last && n === last[1] + 1) last[1] = n;
+                    else runs.push([n, n]);
+                }
+                warns.push(`中间好像缺了：第 ${runs.map(([a, b]) => (a === b ? a : `${a}-${b}`)).join('、')} 卷`);
+            }
+            if (chk.unknown) warns.push(`${chk.unknown} 个文件没认出卷号，放在了最后，请拖到正确位置`);
+            const w = box.querySelector('[data-vol="warn"]');
+            w.hidden = !warns.length;
+            w.innerHTML = warns.map((x) => `<div>${esc(x)}</div>`).join('');
+            box.querySelector('[data-vol="ok"]').textContent = `合并导入（${order.length} 卷）`;
+            box.querySelector('[data-vol="ok"]').disabled = !order.length;
+        };
+        render();
+        return new Promise((resolve) => {
+            const done = (val) => {
+                box.remove();
+                resolve(val);
+            };
+            box.addEventListener('click', (ev) => {
+                if (ev.target === box) return done(null);
+                const b = ev.target.closest('button');
+                if (!b || b.disabled) return;
+                const row = b.closest('.nim-vol-row');
+                if (row && b.dataset.mv) {
+                    const i = Number(row.dataset.i);
+                    const j = i + Number(b.dataset.mv);
+                    if (j < 0 || j >= order.length) return;
+                    [order[i], order[j]] = [order[j], order[i]];
+                    render();
+                    const moved = listEl.querySelector(`[data-i="${j}"]`);
+                    if (moved) {
+                        moved.classList.add('flash');
+                        moved.scrollIntoView({ block: 'nearest' });
+                    }
+                } else if (row && b.hasAttribute('data-rm')) {
+                    order.splice(Number(row.dataset.i), 1);
+                    render();
+                } else if (b.dataset.vol === 'auto') {
+                    order = C.sortVolumes(order);
+                    render();
+                } else if (b.dataset.vol === 'rev') {
+                    order.reverse();
+                    render();
+                } else if (b.dataset.vol === 'cancel') done(null);
+                else if (b.dataset.vol === 'ok') {
+                    if (!order.length) return;
+                    const name = box.querySelector('[data-vol="name"]').value.trim() || C.volumeBookName(order.map((f) => f.name));
+                    if (order.length === 1) return done(order[0]);
+                    done({ name: `${name.replace(/\.(txt|epub)$/i, '')}.txt`, volumes: order.slice(), size: order.reduce((a, f) => a + (f.size || 0), 0) });
+                }
+            });
+            // 拖动排序：手机、电脑都用 pointer 事件，只有按住 ≡ 才拖，列表其他地方照常滑动
+            let drag = null;
+            listEl.addEventListener('pointerdown', (ev) => {
+                const h = ev.target.closest('.nim-vol-handle');
+                if (!h) return;
+                ev.preventDefault();
+                const row = h.closest('.nim-vol-row');
+                drag = { row, id: ev.pointerId };
+                row.classList.add('dragging');
+                try {
+                    h.setPointerCapture(ev.pointerId);
+                } catch (e) {
+                    /* 不支持就算了 */
+                }
+            });
+            listEl.addEventListener('pointermove', (ev) => {
+                if (!drag || ev.pointerId !== drag.id) return;
+                ev.preventDefault();
+                const scroller = listEl.closest('.nim-sheet-body');
+                if (scroller) {
+                    const r = scroller.getBoundingClientRect();
+                    if (ev.clientY < r.top + 40) scroller.scrollTop -= 12;
+                    else if (ev.clientY > r.bottom - 40) scroller.scrollTop += 12;
+                }
+                const rows = [...listEl.querySelectorAll('.nim-vol-row')].filter((x) => x !== drag.row);
+                let before = null;
+                for (const x of rows) {
+                    const r = x.getBoundingClientRect();
+                    if (ev.clientY < r.top + r.height / 2) {
+                        before = x;
+                        break;
+                    }
+                }
+                if (before) {
+                    if (drag.row.nextElementSibling !== before) listEl.insertBefore(drag.row, before);
+                } else if (listEl.lastElementChild !== drag.row) listEl.appendChild(drag.row);
+            });
+            const endDrag = (ev) => {
+                if (!drag || ev.pointerId !== drag.id) return;
+                const newOrder = [...listEl.querySelectorAll('.nim-vol-row')].map((x) => order[Number(x.dataset.i)]);
+                drag = null;
+                order = newOrder;
+                render();
+            };
+            listEl.addEventListener('pointerup', endDrag);
+            listEl.addEventListener('pointercancel', endDrag);
+        });
     }
 
     function sharedOpenDB() {
@@ -2878,6 +3039,33 @@ onmessage = async (e) => {
     // 文件导入
     // ============================================
 
+    /** 读一个 TXT / EPUB；多卷合并的（file.volumes）按顺序逐卷读完接成一本，插图编号顺延 */
+    async function readNovelSource(file) {
+        const readOne = async (f) => {
+            if (/\.epub$/i.test(f.name)) {
+                const r = await parseEpubWithImages(await f.arrayBuffer());
+                return { text: r.text, images: r.images || [], tocAdded: r.tocAdded || 0 };
+            }
+            return { text: await decodeTxt(f), images: [], tocAdded: 0 };
+        };
+        if (!file.volumes) {
+            if (/\.epub$/i.test(file.name)) setStatus('正在读取 EPUB...');
+            return readOne(file);
+        }
+        const parts = [];
+        for (let i = 0; i < file.volumes.length; i++) {
+            const f = file.volumes[i];
+            setStatus(`正在读取第 ${i + 1}/${file.volumes.length} 卷：${f.name}`);
+            try {
+                parts.push(await readOne(f));
+            } catch (e) {
+                throw new Error(`${f.name}：${e.message}`);
+            }
+        }
+        const merged = C.mergeVolumeTexts(parts);
+        return { ...merged, tocAdded: parts.reduce((a, p) => a + p.tocAdded, 0), volumes: file.volumes.map((f, i) => ({ name: f.name, chars: String(parts[i].text || '').length })) };
+    }
+
     async function onNovelFile(file) {
         // 这本已经处理过：不再清空它，新选的小说放进一本新书里，两本各管各的
         // （正在跑或排队的也一样：以前要先停下才能换，现在直接另开一本）
@@ -2887,14 +3075,13 @@ onmessage = async (e) => {
         if (await isTaskFile(file)) return importTask(file);
         let text;
         let images = [];
+        let vols = null;
         try {
-            if (/\.epub$/i.test(file.name)) {
-                setStatus('正在读取 EPUB...');
-                const r = await parseEpubWithImages(await file.arrayBuffer());
-                text = r.text;
-                images = r.images;
-                if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
-            } else text = await decodeTxt(file);
+            const r = await readNovelSource(file);
+            text = r.text;
+            images = r.images;
+            vols = r.volumes || null;
+            if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
         } catch (e) {
             setStatus('');
             return toast(`读取失败：${e.message}`, 'error');
@@ -2913,6 +3100,7 @@ onmessage = async (e) => {
         State.engine = null;
         State.meta = { cardName: baseName(), worldName: baseName(), avatar: '', description: '', scenario: '', avatarImage: '', avatarDirty: true, lastImport: null };
         renderExport();
+        if (vols) log(`已把 ${vols.length} 卷按顺序合成一本：${vols.map((v, i) => `${i + 1}. ${v.name}（${v.chars} 字）`).join('；')}`);
         log(`已读取 ${file.name}，${text.length} 字${State.images.length ? `，插图 ${State.images.length} 张` : ''}`);
         await prepareLayers();
     }
@@ -2925,13 +3113,10 @@ onmessage = async (e) => {
         let text;
         let images = null;
         try {
-            if (/\.epub$/i.test(file.name)) {
-                setStatus('正在读取 EPUB...');
-                const r = await parseEpubWithImages(await file.arrayBuffer());
-                text = r.text;
-                images = r.images;
-                if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
-            } else text = await decodeTxt(file);
+            const r = await readNovelSource(file);
+            text = r.text;
+            images = /\.epub$/i.test(file.name) || file.volumes ? r.images : null;
+            if (r.tocAdded) toast(`EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
         } catch (err) {
             setStatus('');
             return toast(`读取失败：${err.message}`, 'error');
@@ -3055,14 +3240,14 @@ onmessage = async (e) => {
         if (runningBlock('换对照原文')) return;
         let text;
         try {
-            if (/\.epub$/i.test(file.name)) {
-                const r = await parseEpubWithImages(await file.arrayBuffer());
-                text = String(r.text || '').replace(/^〔插图\d+〕$/gm, '');
-                if (r.tocAdded) toast(`原文 EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
-            } else text = await decodeTxt(file);
+            const r = await readNovelSource(file);
+            text = String(r.text || '').replace(/^〔插图\d+〕$/gm, '');
+            if (r.tocAdded) toast(`原文 EPUB 正文里没有章节标题，已按目录补上 ${r.tocAdded} 个`, 'info');
         } catch (e) {
+            setStatus('');
             return toast(`读取失败：${e.message}`, 'error');
         }
+        setStatus('');
         if (!text.trim()) return toast('文件是空的', 'warning');
         State.compareText = text;
         State.compareName = file.name;
@@ -8800,10 +8985,10 @@ onmessage = async (e) => {
     <section class="nim-panel" data-panel="file">
       <div id="nim-hero" class="nim-hero" hidden></div>
       <label class="nim-drop" id="nim-drop">
-        <input type="file" id="nim-file" accept=".txt,.epub" hidden>
+        <input type="file" id="nim-file" accept=".txt,.epub" multiple hidden>
         <div class="nim-drop-icon">${ICONS.file}</div>
         <div class="nim-drop-main" id="nim-drop-text"></div>
-        <div class="nim-muted">TXT 或 EPUB，按 1000 万字设计；EPUB 的插图会留在原位置</div>
+        <div class="nim-muted">TXT 或 EPUB，按 1000 万字设计；EPUB 的插图会留在原位置。分好几卷的可以一次多选，排好顺序合成一本</div>
       </label>
       <div id="nim-inbox" class="nim-inbox"></div>
       <div id="nim-file-stats" class="nim-stats"></div>
@@ -8818,12 +9003,12 @@ onmessage = async (e) => {
             '术语表',
             `<button id="nim-gloss-edit" class="nim-btn sm">查看和编辑</button><button id="nim-gloss-nt" class="nim-btn sm">从小说翻译读取</button><label class="nim-btn sm">导入<input type="file" id="nim-gloss-file" accept=".json,.txt" hidden></label><button id="nim-gloss-clear" class="nim-btn ghost sm">清除</button>`,
         )}
-        ${res('nim-res-cmp', '', '对照原文（校对译文）', `<label class="nim-btn sm">导入<input type="file" id="nim-cmp-file" accept=".txt,.epub" hidden></label><button id="nim-cmp-view" class="nim-btn sm">看章节对齐</button><button id="nim-cmp-clear" class="nim-btn ghost sm">清除</button>`)}
+        ${res('nim-res-cmp', '', '对照原文（校对译文）', `<label class="nim-btn sm">导入<input type="file" id="nim-cmp-file" accept=".txt,.epub" multiple hidden></label><button id="nim-cmp-view" class="nim-btn sm">看章节对齐</button><button id="nim-cmp-clear" class="nim-btn ghost sm">清除</button>`)}
         ${res('nim-res-alias', '', '主角称呼（哪些会换掉）', `<button id="nim-alias-edit" class="nim-btn sm">查看和删改</button>`)}
         ${res('nim-res-ledger', '', '和原文不同的事实', `<button id="nim-ledger-edit" class="nim-btn sm">查看和编辑</button>`)}
         ${res('nim-res-layer', '', '分层与清洗', `<button id="nim-cleanlog" class="nim-btn sm">查看清掉的内容</button><button class="nim-btn sm" data-goto="nim-sec-file">设置</button>`)}
       </div>
-      <div id="nim-file-update" class="nim-row nim-file-update" hidden><span class="nim-muted">小说更新了？已处理的层不动，新增的章节接在后面</span><label class="nim-btn sm">导入完整新版本<input type="file" id="nim-file-new" accept=".txt,.epub" hidden></label><label class="nim-btn sm">只导入新章节<input type="file" id="nim-file-chap" accept=".txt,.epub" hidden></label></div>
+      <div id="nim-file-update" class="nim-row nim-file-update" hidden><span class="nim-muted">小说更新了？已处理的层不动，新增的章节接在后面</span><label class="nim-btn sm">导入完整新版本<input type="file" id="nim-file-new" accept=".txt,.epub" multiple hidden></label><label class="nim-btn sm">只导入新章节<input type="file" id="nim-file-chap" accept=".txt,.epub" multiple hidden></label></div>
     </section>
 
     <section class="nim-panel" data-panel="map">
@@ -9067,6 +9252,21 @@ onmessage = async (e) => {
 .nim-shelf-foot .nim-stepper{display:flex;align-items:center;gap:4px;}
 .nim-shelf-foot .nim-stepper b{min-width:26px;text-align:center;font-size:15px;}
 .nim-shelf-empty{padding:28px 8px;text-align:center;opacity:.75;}
+.nim-vol-name{display:flex;flex-direction:column;gap:4px;}
+.nim-vol-warn{font-size:12px;color:var(--warn);background:rgba(242,180,65,.08);border:1px solid rgba(242,180,65,.3);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:2px;}
+.nim-vol-warn[hidden]{display:none;}
+.nim-vol-list{display:flex;flex-direction:column;gap:6px;}
+.nim-vol-row{display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:10px;background:var(--surface);}
+.nim-vol-row.dragging{border-color:var(--accent);box-shadow:0 6px 18px rgba(0,0,0,.35);opacity:.92;}
+.nim-vol-row.flash{border-color:var(--accent);}
+.nim-vol-handle{flex:none;width:30px;height:34px;display:grid;place-items:center;font-size:18px;color:var(--muted);cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;}
+.nim-vol-idx{flex:none;min-width:22px;text-align:right;font-size:12px;color:var(--muted);}
+.nim-vol-main{flex:1;min-width:0;display:flex;flex-direction:column;}
+.nim-vol-file{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.nim-vol-meta{font-size:11px;color:var(--muted);}
+.nim-vol-meta.bad{color:var(--warn);}
+.nim-vol .nim-sheet-foot{flex-wrap:wrap;}
+.nim-vol .nim-icon-btn:disabled{opacity:.3;cursor:default;}
 
 /* 手机版酒馆会改写弹窗的尺寸，inset:0 在手机上高度会变成 0，所以写死宽高并加 !important */
 .nim-overlay{position:fixed !important;top:0 !important;left:0 !important;right:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important;height:100dvh !important;max-height:none !important;display:flex !important;align-items:center;justify-content:center;background:rgba(8,8,14,.62);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);z-index:99999 !important;box-sizing:border-box;padding:24px;}
@@ -9888,10 +10088,13 @@ button.nim-step:hover{background:var(--surface2);}
             if (el) el.addEventListener(ev, fn);
         };
         const onFile = (id, fn) =>
-            on(id, 'change', (ev) => {
-                const file = ev.target.files && ev.target.files[0];
+            on(id, 'change', async (ev) => {
+                const files = Array.from(ev.target.files || []);
                 ev.target.value = '';
-                if (file) fn(file);
+                if (files.length > 1 && ev.target.multiple) {
+                    const pick = await pickVolumes(files, ev.target.closest('.nim-modal'));
+                    if (pick) fn(pick);
+                } else if (files[0]) fn(files[0]);
             });
         on('nim-close', 'click', () => hub.close());
         on('nim-shelf-btn', 'click', () => hub.showShelf());
@@ -9963,10 +10166,13 @@ button.nim-step:hover{background:var(--surface2);}
             }),
         );
         ['dragleave', 'drop'].forEach((t) => drop.addEventListener(t, () => drop.classList.remove('over')));
-        drop.addEventListener('drop', (ev) => {
+        drop.addEventListener('drop', async (ev) => {
             ev.preventDefault();
-            const file = ev.dataTransfer && ev.dataTransfer.files[0];
-            if (file) onNovelFile(file);
+            const files = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
+            if (files.length > 1) {
+                const pick = await pickVolumes(files, drop.closest('.nim-modal'));
+                if (pick) onNovelFile(pick);
+            } else if (files[0]) onNovelFile(files[0]);
         });
         onFile('nim-tpl', onTemplateFile);
         onFile('nim-tpl2', onTemplateFile);
@@ -10749,10 +10955,10 @@ button.nim-step:hover{background:var(--surface2);}
   </header>
   <div class="nim-shelf-body">
     <div class="nim-shelf-actions">
-      <label class="nim-btn primary">+ 添加小说<input type="file" id="nim-shelf-file" accept=".txt,.epub,.json" hidden></label>
+      <label class="nim-btn primary">+ 添加小说<input type="file" id="nim-shelf-file" accept=".txt,.epub,.json" multiple hidden></label>
       <button type="button" id="nim-shelf-pauseall" class="nim-btn">全部暂停</button>
     </div>
-    <div class="nim-muted">每本小说各有各的正文、世界书、表格、剧情地图和进度，互不影响，可以同时处理。添加时选 TXT、EPUB，或者以前导出的任务进度（.json）。</div>
+    <div class="nim-muted">每本小说各有各的正文、世界书、表格、剧情地图和进度，互不影响，可以同时处理。添加时选 TXT、EPUB，或者以前导出的任务进度（.json）。同一本小说分了好几卷，一次多选，会排好顺序合成书架上的一本。</div>
     <div id="nim-shelf-list"></div>
   </div>
   <div class="nim-shelf-foot">
@@ -10765,10 +10971,21 @@ button.nim-step:hover{background:var(--surface2);}
             Hub.view = 'shelf';
             Hub.lastView = 'shelf';
             el.querySelector('#nim-shelf-close').addEventListener('click', closeAll);
-            el.querySelector('#nim-shelf-file').addEventListener('change', (ev) => {
-                const file = ev.target.files && ev.target.files[0];
+            el.querySelector('#nim-shelf-file').addEventListener('change', async (ev) => {
+                const files = Array.from(ev.target.files || []);
                 ev.target.value = '';
-                if (file) addBook(file);
+                if (files.length > 1) {
+                    // 多选的是好几个任务进度：各导入成一本；正文文件（分卷）合成一本
+                    const novels = files.filter((f) => isNovelFileName(f.name));
+                    const tasks = files.filter((f) => !isNovelFileName(f.name) && /\.json/i.test(f.name));
+                    if (!novels.length && tasks.length) {
+                        for (const f of tasks) await addBook(f);
+                        return;
+                    }
+                    const pick = await pickVolumes(novels.length ? files.filter((f) => !tasks.includes(f)) : files, el.querySelector('.nim-modal'));
+                    if (pick) addBook(pick);
+                    if (tasks.length) hToast(`多选里的 ${tasks.length} 个任务进度没导入：任务进度请单独选`, 'warning');
+                } else if (files[0]) addBook(files[0]);
             });
             el.querySelector('#nim-shelf-pauseall').addEventListener('click', pauseAll);
             el.querySelector('.nim-shelf-foot').addEventListener('click', (ev) => {
