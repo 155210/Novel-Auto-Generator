@@ -4462,7 +4462,7 @@ onmessage = async (e) => {
     // ============================================
 
     const PM = window.NovelImporterPlotMap;
-    const mapUi = { stats: null, statsKey: '', openVol: new Set([0]), openLayer: null, filter: 'all', char: '', brief: false, editOpen: false, scan: null, busy: '', busyCtl: null, live: new Map(), liveDone: new Set() };
+    const mapUi = { stats: null, statsKey: '', openVol: new Set([0]), openLayer: null, filter: 'all', char: '', brief: false, suggChanged: false, editOpen: false, scan: null, busy: '', busyCtl: null, live: new Map(), liveDone: new Set() };
 
     function mapEngine() {
         const e = State.engine;
@@ -4712,13 +4712,36 @@ onmessage = async (e) => {
                   <div class="nim-row"><button class="nim-btn sm" data-map-act="overall-revise">按意见改方案</button><span class="nim-muted">改写点会换成新的一版；再采用时，上一版写进各层的改写指令会先撤掉</span></div></div>
               </div>`
             : '';
+        // 按意见改过方案：和上一版对比，改过的、新增的换颜色
+        const diff = ov && ov.diff && ov.diff.marks ? ov.diff : null;
+        const markOf = (s) => (diff && diff.marks[PM.pointKey(s)]) || null;
+        const resumeText = (s) => (s.resume !== null && s.resume !== undefined ? ` → 第 ${s.resume + 1} 层接回` : '');
+        const diffBar = diff
+            ? (() => {
+                  const live = plan.suggestions.map(markOf);
+                  const ch = live.filter((m) => m && m.kind === 'changed').length;
+                  const nw = live.filter((m) => m && m.kind === 'new').length;
+                  const same = plan.suggestions.length - ch - nw;
+                  const rm = diff.removed || [];
+                  return `<div class="nim-sugg-diff"><span>这一版对比上一版：<span class="nim-tag orange">改过 ${ch}</span> <span class="nim-tag blue">新增 ${nw}</span> <span class="nim-tag">没变 ${same}</span>${rm.length ? ` <span class="nim-tag red">去掉 ${rm.length}</span>` : ''}</span>${ch + nw ? `<button class="nim-chip ${mapUi.suggChanged ? 'on' : ''}" data-map-act="sugg-changed">只看改过和新增的</button>` : ''}
+                    ${rm.length ? `<details class="nim-fold nim-subfold"><summary>上一版有、这一版去掉的 ${rm.length} 条</summary><ul>${rm.map((o) => `<li>第 ${o.layer + 1} 层${resumeText(o)}：${esc(o.change)}</li>`).join('')}</ul></details>` : ''}</div>`;
+              })()
+            : '';
         const sg = plan.suggestions.length
-            ? `<div class="nim-sub">AI 提议的改写点（${plan.suggestions.length} 条）<button class="nim-btn xs" data-map-act="sugg-all">全部采用</button> <button class="nim-btn xs ghost" data-map-act="sugg-none">全部不采用</button></div><ul class="nim-map-sugg">${plan.suggestions
-                  .map(
-                      (s, k) => `<li><b>第 ${s.layer + 1} 层${s.resume !== null && s.resume !== undefined ? ` → 第 ${s.resume + 1} 层接回` : ''}</b><div class="nim-muted">${esc(s.reason)}</div><div>${esc(s.change)}</div>
+            ? `<div class="nim-sub">AI 提议的改写点（${plan.suggestions.length} 条）<button class="nim-btn xs" data-map-act="sugg-all">全部采用</button> <button class="nim-btn xs ghost" data-map-act="sugg-none">全部不采用</button></div>${diffBar}<ul class="nim-map-sugg">${plan.suggestions
+                  .map((s, k) => {
+                      const m = markOf(s);
+                      const kind = m ? m.kind : '';
+                      if (mapUi.suggChanged && kind !== 'changed' && kind !== 'new') return '';
+                      const tag = kind === 'changed' ? ' <span class="nim-tag orange">改过</span>' : kind === 'new' ? ' <span class="nim-tag blue">新增</span>' : '';
+                      const was =
+                          kind === 'changed' && m.old
+                              ? `<details class="nim-sugg-old"><summary>上一版怎么写的</summary>${resumeText(m.old) !== resumeText(s) ? `<div class="nim-muted">接回：${m.old.resume !== null && m.old.resume !== undefined ? `第 ${m.old.resume + 1} 层` : '不接回'}</div>` : ''}${String(m.old.reason || '') !== String(s.reason || '') ? `<div class="nim-muted">${esc(m.old.reason)}</div>` : ''}<div>${esc(m.old.change)}</div></details>`
+                              : '';
+                      return `<li class="${kind === 'changed' || kind === 'new' ? `nim-sugg-${kind}` : ''}"><b>第 ${s.layer + 1} 层${resumeText(s)}</b>${tag}<div class="nim-muted">${esc(s.reason)}</div><div>${esc(s.change)}</div>${was}
                         <div class="nim-row"><button class="nim-btn sm" data-map-act="sugg-take" data-k="${k}">采用</button><button class="nim-btn sm ghost" data-map-act="sugg-go" data-k="${k}">看这层</button><button class="nim-btn sm ghost" data-map-act="sugg-drop" data-k="${k}">不要</button></div>
-                        ${ov ? `<textarea class="nim-input nim-textarea nim-sugg-fb" rows="2" data-point-fb="${esc(PM.pointKey(s))}" placeholder="这层的改法哪里不行、想怎么改（不填就是没意见）">${esc((ov.pointFb || {})[PM.pointKey(s)] || '')}</textarea>` : ''}</li>`,
-                  )
+                        ${ov ? `<textarea class="nim-input nim-textarea nim-sugg-fb" rows="2" data-point-fb="${esc(PM.pointKey(s))}" placeholder="这层的改法哪里不行、想怎么改（不填就是没意见）">${esc((ov.pointFb || {})[PM.pointKey(s)] || '')}</textarea>` : ''}</li>`;
+                  })
                   .join('')}</ul>${ov ? `<div class="nim-row nim-sugg-foot"><button class="nim-btn primary" data-map-act="overall-revise">按意见改方案</button><span class="nim-muted" id="nim-fb-count">${fbCountText()}</span></div>` : ''}`
             : '';
 
@@ -5376,12 +5399,14 @@ onmessage = async (e) => {
             State.plan = {
                 ...PM.bumpPlanGen(State.plan, ov && (ov.points || [])),
                 overallReq: request,
-                overall: { request, idea: r.idea, facts: r.facts, points: r.points, rounds, applied: !!sameFacts, appliedFacts: (sameRange && ov.appliedFacts) || [], appliedFrom: sameRange ? Number(ov.appliedFrom) || 0 : fromLayer, fromLayer },
+                overall: { request, idea: r.idea, facts: r.facts, points: r.points, diff: prev ? PM.diffPoints(prev.points, r.points) : null, rounds, applied: !!sameFacts, appliedFacts: (sameRange && ov.appliedFacts) || [], appliedFrom: sameRange ? Number(ov.appliedFrom) || 0 : fromLayer, fromLayer },
                 suggestions: r.points,
             };
             if (revise) mapUi.overallFb = ''; // 各层意见随新方案一起清空（新方案的 pointFb 是空的）
+            mapUi.suggChanged = false;
             savePlan();
-            toast(`${revise ? `方案改好了（第 ${rounds.length} 轮）` : '整体方案出来了'}：${r.facts.length} 条新设定，${r.points.length} 个改写点${ov && sameRange && ov.applied && !sameFacts ? '。新设定变了，要重新点「把新设定加进事实账本」' : ''}`, 'success');
+            const dc = State.plan.overall.diff && State.plan.overall.diff.counts;
+            toast(`${revise ? `方案改好了（第 ${rounds.length} 轮）` : '整体方案出来了'}：${r.facts.length} 条新设定，${r.points.length} 个改写点${dc ? `（改了 ${dc.changed}、新增 ${dc.new}、去掉 ${dc.removed}，改过的标了颜色）` : ''}${ov && sameRange && ov.applied && !sameFacts ? '。新设定变了，要重新点「把新设定加进事实账本」' : ''}`, 'success');
         } catch (err) {
             if (String(err.message) === 'ABORTED') toast('已停止', 'info');
             else toast(`出方案失败：${err.message}`, 'error');
@@ -5611,6 +5636,10 @@ onmessage = async (e) => {
             }
             else if (act === 'brief') {
                 mapUi.brief = !mapUi.brief;
+                renderMap();
+            }
+            else if (act === 'sugg-changed') {
+                mapUi.suggChanged = !mapUi.suggChanged;
                 renderMap();
             }
             else if (act === 'goto-run') {
@@ -9579,6 +9608,10 @@ select.nim-input{appearance:auto;}
 .nim-map-outline{padding:8px;border-radius:10px;border:1px solid var(--line);display:flex;flex-direction:column;gap:4px;}
 .nim-map-sugg{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;}
 .nim-map-sugg li{padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--surface);font-size:13px;}
+.nim-map-sugg li.nim-sugg-changed{border-color:rgba(242,180,65,.75);background:rgba(242,180,65,.10);border-left-width:4px;}
+.nim-map-sugg li.nim-sugg-new{border-color:rgba(106,168,255,.75);background:rgba(106,168,255,.10);border-left-width:4px;}
+.nim-sugg-old{margin-top:6px;font-size:12px;opacity:.85;}.nim-sugg-old summary{cursor:pointer;color:var(--muted);}
+.nim-sugg-diff{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:4px 0 8px;font-size:12px;}.nim-sugg-diff details{flex-basis:100%;}
 .nim-map-num{width:5em;}
 .nim-heat-wrap{overflow-x:auto;}
 .nim-heat{border-collapse:collapse;font-size:11px;font-variant-numeric:tabular-nums;}

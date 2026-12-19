@@ -689,6 +689,40 @@ ${mapLinesFit(layers, plan, maxChars).text}
         return `${x.layer}:${hashText(String(x.change || ''))}`;
     }
 
+    /**
+     * 按意见改方案后，新一版的改写点和上一版对比：
+     * same：层号、接回、原因、改法都一样；changed：同一层还在但内容改了（old 是上一版那条）；new：上一版这层没有改写点。
+     * 返回 { marks: {pointKey: {kind, old}}, removed: [上一版有、新一版没了的], counts }
+     */
+    function diffPoints(prev, next) {
+        const sig = (x) => `${x.layer}|${x.resume === null || x.resume === undefined ? '' : x.resume}|${String(x.reason || '').trim()}|${String(x.change || '').trim()}`;
+        const left = [...(prev || [])];
+        const marks = {};
+        const counts = { same: 0, changed: 0, new: 0, removed: 0 };
+        const rest = [];
+        for (const x of next || []) {
+            const j = left.findIndex((o) => sig(o) === sig(x));
+            if (j >= 0) {
+                left.splice(j, 1);
+                marks[pointKey(x)] = { kind: 'same' };
+                counts.same++;
+            } else rest.push(x);
+        }
+        for (const x of rest) {
+            const j = left.findIndex((o) => o.layer === x.layer);
+            if (j >= 0) {
+                marks[pointKey(x)] = { kind: 'changed', old: left[j] };
+                left.splice(j, 1);
+                counts.changed++;
+            } else {
+                marks[pointKey(x)] = { kind: 'new' };
+                counts.new++;
+            }
+        }
+        counts.removed = left.length;
+        return { marks, removed: left, counts };
+    }
+
     /** 把总意见和各层改写点下面填的意见整理成一份，发给 AI 改方案 */
     function composeFeedback(general, points, pointFb = {}) {
         const lines = [];
@@ -1007,6 +1041,7 @@ ${after || '（到结尾）'}
         stripOldAdopted,
         adoptPoint,
         composeFeedback,
+        diffPoints,
         parseSuggestResponse,
         buildOutlinePrompt,
         parseOutlineResponse,

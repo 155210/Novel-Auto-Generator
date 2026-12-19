@@ -364,6 +364,29 @@ describe('剧情地图：改写点逐层意见', () => {
         expect(M.composeFeedback(' ', pts, {})).toBe('');
         expect(M.pointKey(pts[0])).not.toBe(M.pointKey({ layer: 1, change: '别的' }));
     });
+
+    it('diffPoints：按意见改方案后标出改过、新增、去掉的改写点', () => {
+        const prev = [
+            { layer: 1, resume: 3, reason: '原因A', change: '改法A' },
+            { layer: 5, resume: null, reason: '原因B', change: '改法B' },
+            { layer: 9, resume: null, reason: '原因C', change: '改法C' },
+        ];
+        const next = [
+            { layer: 1, resume: 3, reason: '原因A', change: '改法A' },
+            { layer: 5, resume: 7, reason: '原因B', change: '改法B2' },
+            { layer: 12, resume: null, reason: '原因D', change: '改法D' },
+        ];
+        const d = M.diffPoints(prev, next);
+        expect(d.marks[M.pointKey(next[0])].kind).toBe('same');
+        expect(d.marks[M.pointKey(next[1])]).toEqual({ kind: 'changed', old: prev[1] });
+        expect(d.marks[M.pointKey(next[2])].kind).toBe('new');
+        expect(d.removed).toEqual([prev[2]]);
+        expect(d.counts).toEqual({ same: 1, changed: 1, new: 1, removed: 1 });
+        // 只改了接回也算改过
+        const d2 = M.diffPoints([prev[0]], [{ ...prev[0], resume: 4 }]);
+        expect(d2.counts.changed).toBe(1);
+        expect(M.diffPoints(null, next).counts.new).toBe(3);
+    });
 });
 
 describe('复制全书原剧情', () => {
