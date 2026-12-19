@@ -4713,7 +4713,7 @@ onmessage = async (e) => {
               </div>`
             : '';
         const sg = plan.suggestions.length
-            ? `<div class="nim-sub">AI 提议的改写点（${plan.suggestions.length} 条）<button class="nim-btn xs" data-map-act="sugg-all">全部采用</button></div><ul class="nim-map-sugg">${plan.suggestions
+            ? `<div class="nim-sub">AI 提议的改写点（${plan.suggestions.length} 条）<button class="nim-btn xs" data-map-act="sugg-all">全部采用</button> <button class="nim-btn xs ghost" data-map-act="sugg-none">全部不采用</button></div><ul class="nim-map-sugg">${plan.suggestions
                   .map(
                       (s, k) => `<li><b>第 ${s.layer + 1} 层${s.resume !== null && s.resume !== undefined ? ` → 第 ${s.resume + 1} 层接回` : ''}</b><div class="nim-muted">${esc(s.reason)}</div><div>${esc(s.change)}</div>
                         <div class="nim-row"><button class="nim-btn sm" data-map-act="sugg-take" data-k="${k}">采用</button><button class="nim-btn sm ghost" data-map-act="sugg-go" data-k="${k}">看这层</button><button class="nim-btn sm ghost" data-map-act="sugg-drop" data-k="${k}">不要</button></div>
@@ -5625,6 +5625,14 @@ onmessage = async (e) => {
                 renderMap();
             } else if (act === 'sugg-take') takeSuggestion(Number(b.dataset.k));
             else if (act === 'sugg-all') takeAllSuggestions();
+            else if (act === 'sugg-none') {
+                const k = (State.plan.suggestions || []).length;
+                if (!k || !confirm(`这 ${k} 条改写点都不要？（已经采用、写进各层的改写指令不会撤回）`)) return;
+                State.plan = { ...State.plan, suggestions: [] };
+                savePlan();
+                renderMap();
+                toast(`去掉了 ${k} 条改写点`, 'success');
+            }
             else if (act === 'clear-instr') {
                 const n = Object.keys(State.plan.layers || {}).filter((k) => PM.layerPlan(State.plan, Number(k)).instruction).length;
                 if (!n) return toast('各层都没有改写指令', 'info');
