@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.2';
+    const VERSION = '1.8.4';
 
     // ============================================
     // 默认配置
@@ -186,6 +186,17 @@ P段号 |  | ++新段落          在该段之后另起一段
 <世界书>JSON，没有新内容就输出 {}</世界书>
 <表格>JSON，没有变化就输出 {}</表格>`;
 
+    // 色情判定：只回「是」或「否」，程序按这个在楼层标题末尾加标记（不让 AI 自己改标题，免得顺手把标题也改了）
+    const NSFW_FORMAT = '<色情>本层正文里有性爱或露骨的色情描写就写「是」，没有就写「否」</色情>';
+    /** <色情> 的内容 → true / false；没写或看不懂 → null */
+    function parseNsfw(text) {
+        const t = String(text || '').replace(/[\s「」"'。.]/g, '');
+        if (!t) return null;
+        if (/^(否|无|没有|不是|no|false)/i.test(t)) return false;
+        if (/^(是|有|yes|true)/i.test(t)) return true;
+        return null;
+    }
+
     // 放在输出格式后面的 JSON 写法提醒
     const JSON_REMINDER = `<改写判定>、<世界书>、<表格> 里必须是能被 JSON.parse 解析的合法 JSON：键和字符串一律用英文双引号 "，字符串里要用引号就写成 \\" 或改用「」，字符串里不要直接回车（换行写 \\n），不要注释、尾逗号、代码块标记。`;
 
@@ -249,6 +260,8 @@ P段号 |  | ++新段落          在该段之后另起一段
         bodyTag: '正文',
         titleMode: 'ai', // ai：AI 起标题；original：用原文章节标题
         titleFormat: '#第{n}{unit}：{title}',
+        nsfwMarkEnabled: true, // 每层让 AI 顺带判断有没有色情内容，有就在楼层标题末尾加 nsfwMark
+        nsfwMark: '🔞',
         bodyTitleFormat: '', // 正文里章节标题的格式；空着跟楼层标题格式一样（楼层标题格式里没有 {unit}，比如「第{n}层」时用默认的第X章/话）
         chapterUnit: 'auto', // auto：按原文判断；章；话
 
@@ -431,7 +444,7 @@ P段号 |  | ++新段落          在该段之后另起一段
     // 正文里常见的排版标签，不算「别的标签」
     const INLINE_TAGS = new Set(['b', 'i', 'u', 's', 'em', 'strong', 'span', 'font', 'ruby', 'rt', 'rp', 'sup', 'sub', 'small', 'big', 'center', 'p', 'br', 'mark', 'q']);
     // 插件自己的协议标签：夹在正文里的直接丢掉（表格由程序按 <表格> 生成 tableEdit，留着会重复插入）
-    const PROTOCOL_TAGS = new Set(['bt', '摘要', '补丁', '改写判定', '称呼', '世界书', '表格', '新术语', '主角', '大总结', '改写正文', '正文', 'tableedit', '上一层结尾', '原文']);
+    const PROTOCOL_TAGS = new Set(['bt', '色情', '摘要', '补丁', '改写判定', '称呼', '世界书', '表格', '新术语', '主角', '大总结', '改写正文', '正文', 'tableedit', '上一层结尾', '原文']);
 
     /**
      * AI 有时把别的标签（状态栏、Calculated_data 之类）写进 <正文> 里。
@@ -1414,6 +1427,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         if (tr && !layer.fullZh && s.glossaryEnabled) format += '\n<新术语>\n原文 → 译名\n</新术语>';
         if (cmp && !tr) format += '\n<校对>\nP段号 | 要改的那一句（从本层正文原样复制）| =改好的这一句 // 问题类型：一句话说明\n</校对>';
         if (!protagonistOf(s, state)) format += '\n<主角>主角的名字，看不出就留空</主角>';
+        if (s.nsfwMarkEnabled) format += `\n${NSFW_FORMAT}`;
         const custom = parseCustomTags(s.customTags).filter((t) => t.tag !== s.titleTag && t.tag !== s.bodyTag);
         for (const t of custom) format += `\n<${t.tag}>${t.rule || '按用户要求写'}</${t.tag}>`;
         // 放在世界书、术语表、前情后面，免得被前面的旧写法盖过去
@@ -1714,6 +1728,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         const big = extractTag(raw, '大总结');
         const terms = extractTag(raw, '新术语');
         const hero = extractTag(raw, '主角');
+        const nsfw = extractTag(raw, '色情');
 
         if (!title.closed) errors.push('缺少 <bt> 标题');
         if (!summary.closed) errors.push('缺少 <摘要>');
@@ -1843,6 +1858,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
             worldbook,
             tableOps,
             bigSummary: big.closed ? big.content : '',
+            nsfw: nsfw.closed ? parseNsfw(nsfw.content) : null,
             terms: terms.closed ? parseGlossaryLines(terms.content) : [],
             // 只认一个短名字；「无」「未知」之类当没认出来
             protagonist: (() => {
@@ -4763,9 +4779,15 @@ ${blocks}`;
 
         /** 只让 AI 重新输出 JSON 的提示词：用这层处理完的正文当原文，不再要正文 */
         let jsonWbNames = [];
-        /** 只重新输出哪几段：all 三段都要；table 只要表格；worldbook 只要世界书 */
+        /** 只重新输出哪几段：all 三段都要；table 只要表格；worldbook 只要世界书；也可以传段名数组（比如 ['世界书', '表格']）多选 */
         const JSON_PART_TAGS = { all: JSON_TAGS, table: ['表格'], worldbook: ['世界书'] };
+        // 「只重新输出这部分」能选的段：三段 JSON，加上色情判定
+        const REGEN_TAGS = [...JSON_TAGS, '色情'];
         function jsonPartTags(part) {
+            if (Array.isArray(part)) {
+                const picked = REGEN_TAGS.filter((t) => part.includes(t));
+                return picked.length ? picked : JSON_TAGS;
+            }
             return JSON_PART_TAGS[part] || JSON_TAGS;
         }
         function buildJsonOnlyPrompt(i, st, extraPrompt, part = 'all') {
@@ -4774,7 +4796,8 @@ ${blocks}`;
             jsonWbNames = [];
             const r = E.results[i];
             const body = splitBodyBlocks(r.finalParas.join('\n'), settings.bodyTag).body;
-            const parts = [`你是小说资料整理助手。下面是一部小说第 ${i + 1} 层已经定稿的正文。正文不用改、也不要输出；只按要求输出这一层的 ${tags.map((t) => `<${t}>`).join('、')}${tags.length > 1 ? ` ${tags.length} 段` : ''}，每段都必须是能被 JSON.parse 解析的合法 JSON（键和字符串用英文双引号，字符串里的双引号写成 \\"，不要注释、尾逗号、代码块标记）。`];
+            const jsonTags = tags.filter((t) => JSON_TAGS.includes(t));
+            const parts = [`你是小说资料整理助手。下面是一部小说第 ${i + 1} 层已经定稿的正文。正文不用改、也不要输出；只按要求输出这一层的 ${tags.map((t) => `<${t}>`).join('、')}${tags.length > 1 ? ` ${tags.length} 段` : ''}${jsonTags.length ? `，${jsonTags.map((t) => `<${t}>`).join('、')} 都必须是能被 JSON.parse 解析的合法 JSON（键和字符串用英文双引号，字符串里的双引号写成 \\"，不要注释、尾逗号、代码块标记）` : ''}。`];
             const div = tags.includes('改写判定') ? buildDivergenceSection(s, st, !!E.layers[i].translate) : '';
             if (div) parts.push(div);
             if (s.worldbookEnabled && tags.includes('世界书')) {
@@ -4795,8 +4818,9 @@ ${blocks}`;
                 改写判定: '<改写判定>{"触发": false, "规则": "", "说明": "", "回归原文": false, "事实": [], "作废": []}</改写判定>',
                 世界书: '<世界书>JSON，没有新内容就输出 {}</世界书>',
                 表格: '<表格>JSON，没有变化就输出 {}</表格>',
+                色情: NSFW_FORMAT,
             };
-            parts.push(`## 输出格式（只输出${tags.length > 1 ? `这 ${tags.length} 段` : '这一段'}，别的什么都不要写）\n${tags.map((t) => fmt[t]).join('\n')}\n\n${String(s.jsonReminder ?? JSON_REMINDER).trim()}`);
+            parts.push(`## 输出格式（只输出${tags.length > 1 ? `这 ${tags.length} 段` : '这一段'}，别的什么都不要写）\n${tags.map((t) => fmt[t]).join('\n')}${jsonTags.length ? `\n\n${String(s.jsonReminder ?? JSON_REMINDER).trim()}` : ''}`);
             return parts.join('\n\n');
         }
 
@@ -4828,8 +4852,11 @@ ${blocks}`;
             if (E.running) throw new Error('正在处理中');
             if (E.editing.size) throw new Error(`第 ${[...E.editing].map((x) => x + 1).join('、')} 层正在按要求改，等改完再来`);
             const todo = [];
-            for (let k = from; k < E.layers.length; k++) if (E.results[k] && E.results[k].status === 'done') todo.push(k);
-            if (!todo.length) throw new Error('这层往后没有完成的层');
+            // opts.to：改到第几层为止（从 0 数，含这层）；不给就到最后一层
+            const last = Number.isInteger(opts.to) ? Math.min(opts.to, E.layers.length - 1) : E.layers.length - 1;
+            if (last < from) throw new Error('结束层不能在开始层前面');
+            for (let k = from; k <= last; k++) if (E.results[k] && E.results[k].status === 'done') todo.push(k);
+            if (!todo.length) throw new Error(Number.isInteger(opts.to) ? '这几层里没有完成的层' : '这层往后没有完成的层');
             E.running = true;
             E.stopRequested = false;
             E.pauseRequested = false;
@@ -4884,7 +4911,7 @@ ${blocks}`;
             const messages = opts.usePreset
                 ? buildMessages(prompt)
                 : [
-                      { role: 'system', content: '你是小说资料整理助手，只输出要求的几段 JSON，不写正文、不写别的话。' },
+                      { role: 'system', content: '你是小说资料整理助手，只输出要求的那几段，不写正文、不写别的话。' },
                       { role: 'user', content: prompt },
                   ];
             const r = { ...old, calls: (old.calls || []).slice(), tokens: old.tokens ? { ...old.tokens } : undefined };
@@ -4951,7 +4978,7 @@ ${blocks}`;
             }
             if (!tags.includes('世界书') && op.worldbook) parsed.worldbook = op.worldbook;
             if (!tags.includes('表格') && op.tableOps) parsed.tableOps = op.tableOps;
-            if (part !== 'all') parsed.warnings = parsed.warnings.filter((w) => tags.some((t) => String(w).includes(t)));
+            if (!JSON_TAGS.every((t) => tags.includes(t))) parsed.warnings = parsed.warnings.filter((w) => tags.some((t) => String(w).includes(t)));
             Object.assign(r, { raw, parsed, warnings: parsed.warnings, providedNames: uniq([...(old.providedNames || []), ...wbNames]) });
             try {
                 if (tags.includes('世界书')) await mergeUnseenEntries(i, st, parsed, r);
@@ -4964,7 +4991,7 @@ ${blocks}`;
             r.tableLog = c.out.tableLog;
             r.divergenceStart = c.out.divergenceStart;
             r.inDivergence = c.out.inDivergence;
-            pushUndo(r, old, part === 'table' ? '只重新输出表格' : part === 'worldbook' ? '只重新输出世界书' : '只重新输出 JSON');
+            pushUndo(r, old, tags.length === JSON_TAGS.length && JSON_TAGS.every((t) => tags.includes(t)) ? '只重新输出 JSON' : `只重新输出${tags.join('、')}`);
             // 换成新对象，重放缓存会从这层往后重新算
             E.results[i] = r;
             emit('layer-done', { index: i, result: r, json: true });
@@ -5180,6 +5207,12 @@ ${blocks}`;
                 parsed.summary = edit.summary.trim();
                 putRaw('摘要', parsed.summary);
             }
+            // 色情标记：手动勾的写回原始回复（没有 <色情> 就补上），重新解析时不会变回去
+            if (typeof edit.nsfw === 'boolean' && edit.nsfw !== (parsed.nsfw === true)) {
+                parsed.nsfw = edit.nsfw;
+                const v = edit.nsfw ? '是' : '否';
+                if (typeof raw === 'string') raw = extractTag(raw, '色情').closed ? replaceTag(raw, '色情', v) : `${raw}\n<色情>${v}</色情>`;
+            }
             const nr = { ...r, parsed, raw };
             if (typeof edit.body === 'string') {
                 const paras = edit.body.replace(/\r\n?/g, '\n').split('\n');
@@ -5202,7 +5235,7 @@ ${blocks}`;
                     }
                 }
             }
-            if (JSON.stringify([nr.finalParas, parsed.title, parsed.summary, nr.tagBlocks]) === JSON.stringify([r.finalParas, r.parsed.title, r.parsed.summary, r.tagBlocks])) return null;
+            if (JSON.stringify([nr.finalParas, parsed.title, parsed.summary, nr.tagBlocks, parsed.nsfw === true]) === JSON.stringify([r.finalParas, r.parsed.title, r.parsed.summary, r.tagBlocks, r.parsed.nsfw === true])) return null;
             nr.manualEdited = (r.manualEdited || 0) + 1;
             pushUndo(nr, r, '手动编辑');
             E.results[i] = nr;
@@ -5446,6 +5479,8 @@ ${blocks}`;
                 if (settings.titleMode === 'original' && !(E.layers[i].chapters || []).length && lastHeading) heading = lastHeading.replace(/（续）$/, '') + '（续）';
                 lastHeading = heading;
                 if (only !== null && i !== only) continue;
+                // 色情标记放在标题最后（续标题不跟着带，每层按自己的判定）
+                if (settings.nsfwMarkEnabled !== false && r.parsed && r.parsed.nsfw === true && String(settings.nsfwMark ?? '🔞').trim()) heading += String(settings.nsfwMark ?? '🔞').trim();
                 const parts = floorParts(i, r.finalParas);
                 const layout = floorTagLayout(r, parts.extras);
                 const floor = {

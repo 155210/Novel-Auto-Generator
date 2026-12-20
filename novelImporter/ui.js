@@ -840,6 +840,8 @@
                 ],
             },
             { key: 'titleFormat', label: '楼层标题格式（写在 <bt> 里）', type: 'text', hint: '{n} 章号或层号，{unit} 章或话，{title} 标题；想要「第X层」就写 #第{n}层：{title}' },
+            { key: 'nsfwMarkEnabled', label: '有色情内容的层在楼层标题后面加标记', type: 'check', hint: '每层让 AI 顺带回一句 <色情>是/否</色情>，程序按这个加标记，不会让 AI 改标题。已经生成好的层：在单层审阅「只让 AI 重新输出这部分」里勾「色情标记」补判，或者在「手动编辑这层」里自己勾' },
+            { key: 'nsfwMark', label: '色情标记用什么符号', type: 'text', hint: '默认 🔞，也可以写 +18、[R18] 之类；加在楼层标题最后' },
             { key: 'bodyTitleFormat', label: '正文里章节标题的格式', type: 'text', hint: '一层里有好几章时，正文中间的「第X话」用这个；空着跟楼层标题格式一样，楼层标题是「第X层」时自动用 #第{n}{unit}：{title}' },
             {
                 key: 'chapterUnit',
@@ -6947,6 +6949,7 @@ onmessage = async (e) => {
             const title = r && r.parsed ? r.parsed.title : (l.chapters[0] || l.paras[0].text).slice(0, 30);
             const flags = [];
             // 列表里标签用短字，给标题留地方；完整意思放 title 里
+            if (r && r.parsed && r.parsed.nsfw === true) flags.push(`<span class="nim-tag" title="有色情内容">${esc(String(State.settings.nsfwMark ?? '🔞').trim() || '色情')}</span>`);
             if (r && r.divergenceStart) flags.push('<span class="nim-tag red" title="剧情改写起点">改写起点</span>');
             else if (r && r.inDivergence) flags.push('<span class="nim-tag orange" title="剧情改写中">改写中</span>');
             const bad = jsonBroken(r);
@@ -7346,15 +7349,16 @@ onmessage = async (e) => {
                 const bad = r.warnings && r.warnings.length;
                 pWb += `<details class="nim-fold"${bad ? ' open' : ''}><summary>只让 AI 重新输出这部分（正文不动）${bad ? '<span class="nim-muted">：这层有 JSON 没用上</span>' : ''}</summary>
               <textarea id="nim-json-fb" class="nim-input nim-textarea" rows="3" placeholder="可留空。例如：表格 JSON 里的字符串引号要转义；世界书补上花恋的身高"></textarea>
-              <div class="nim-row"><label class="nim-muted">要哪些：</label><select id="nim-json-part" class="nim-input" style="width:auto"><option value="all">三段都要（改写判定、世界书、表格）</option><option value="table">只要表格</option><option value="worldbook">只要世界书</option></select></div>
-              <div class="nim-row"><label class="nim-muted"><input type="checkbox" id="nim-json-tail"> 从这层一直改到最后一层（一层接一层自动跑）</label></div>
+              <div class="nim-row"><span class="nim-muted">要哪些（可多选）：</span><label class="nim-muted"><input type="checkbox" class="nim-json-part" value="改写判定" checked> 改写判定</label><label class="nim-muted"><input type="checkbox" class="nim-json-part" value="世界书" checked> 世界书</label><label class="nim-muted"><input type="checkbox" class="nim-json-part" value="表格" checked> 表格</label><label class="nim-muted"><input type="checkbox" class="nim-json-part" value="色情"> 色情标记</label></div>
+              <div class="nim-row"><label class="nim-muted"><input type="checkbox" id="nim-json-tail"> 从这层一直往后改（一层接一层自动跑），改到第</label><input type="number" id="nim-json-to" class="nim-input" style="width:5.5em" min="${i + 1}" max="${e.layers.length}" value="${e.layers.length}"><span class="nim-muted">层（共 ${e.layers.length} 层）</span></div>
               <div class="nim-row"><label class="nim-muted"><input type="checkbox" id="nim-json-preset"> 套用酒馆预设（AI 拒绝时再勾）</label></div>
-              <div class="nim-row"><button id="nim-json-go" class="nim-btn sm">只重新输出这部分</button><span class="nim-muted">正文不动；不勾「改到最后」时之后的层保留</span></div>
+              <div class="nim-row"><button id="nim-json-go" class="nim-btn sm">只重新输出这部分</button><span class="nim-muted">正文不动；不勾「往后改」时之后的层保留</span></div>
             </details>`;
             }
             const tagText = (e.layerTagBlocks ? e.layerTagBlocks(i) : []).join('\n\n');
             pMore += `<details class="nim-fold" id="nim-medit"><summary>手动编辑这层（标题、正文、摘要、其他标签）</summary>
               <div class="nim-field"><label>标题</label><input id="nim-medit-title" class="nim-input" value="${esc(r.parsed.title || '')}"></div>
+              <div class="nim-row"><label class="nim-muted"><input type="checkbox" id="nim-medit-nsfw"${r.parsed.nsfw === true ? ' checked' : ''}> 这层有色情内容（楼层标题后面加${esc(String(State.settings.nsfwMark ?? '🔞').trim() || '标记')}）</label></div>
               <div class="nim-field"><label>正文<span class="nim-muted">（一行一段；&lt;bbi_image&gt;、插图标记那几行别删）</span></label><textarea id="nim-medit-body" class="nim-input nim-textarea" rows="14">${esc((r.finalParas || []).join('\n'))}</textarea></div>
               <div class="nim-field"><label>摘要</label><textarea id="nim-medit-sum" class="nim-input nim-textarea" rows="4">${esc(r.parsed.summary || '')}</textarea></div>
               <div class="nim-field"><label>其他标签<span class="nim-muted">（楼里正文以外的标签，比如状态栏；每段用 &lt;标签名&gt;…&lt;/标签名&gt; 包着，整段删掉就是不要了）</span></label><textarea id="nim-medit-tags" class="nim-input nim-textarea" rows="6" placeholder="这层没有其他标签">${esc(tagText)}</textarea></div>
@@ -7501,17 +7505,22 @@ onmessage = async (e) => {
                 if (e.running) return toast('正在处理中，先暂停再重做', 'warning');
                 const extra = $('nim-json-fb').value.trim();
                 const usePreset = $('nim-json-preset').checked;
-                const part = ($('nim-json-part') && $('nim-json-part').value) || 'all';
+                const part = [...document.querySelectorAll('.nim-json-part')].filter((x) => x.checked).map((x) => x.value);
+                if (!part.length) return toast('至少勾一段（改写判定、世界书、表格、色情标记）', 'warning');
                 const tail = $('nim-json-tail') && $('nim-json-tail').checked;
-                const what = { all: 'JSON', table: '表格', worldbook: '世界书' }[part] || 'JSON';
+                const what = part.length === 3 && !part.includes('色情') ? 'JSON' : part.join('、');
+                // 改到第几层：界面上从 1 数，引擎从 0 数；空着或超出就到最后一层
+                const toN = parseInt(($('nim-json-to') && $('nim-json-to').value) || '', 10);
+                const to = Number.isFinite(toN) ? Math.min(Math.max(toN, 1), e.layers.length) - 1 : e.layers.length - 1;
+                if (tail && to < i) return toast(`结束层不能比第 ${i + 1} 层还靠前`, 'warning');
                 collectFields();
                 // 点过停止后这个标记还留着，不清掉请求一发就会被当成已停止
                 State.stopped = false;
                 jsonBtn.disabled = true;
                 if (tail) {
-                    log(`从第 ${i + 1} 层到最后一层只重新输出${what}${extra ? `：${extra}` : ''}`);
+                    log(`从第 ${i + 1} 层到第 ${to + 1} 层只重新输出${what}${extra ? `：${extra}` : ''}`);
                     try {
-                        const job = e.regenJsonRange(i, extra, { usePreset, part }, (k, res) => {
+                        const job = e.regenJsonRange(i, extra, { usePreset, part, to }, (k, res) => {
                             log(res.ok ? `第 ${k + 1} 层${what}已换上${res.result.warnings && res.result.warnings.length ? `（${res.result.warnings.join('；')}）` : ''}` : `第 ${k + 1} 层${what}没换成：${res.error}`);
                             saveProgress();
                             renderAll();
@@ -7520,14 +7529,14 @@ onmessage = async (e) => {
                         const out = await job;
                         let msg = `${out.done.length}/${out.total} 层已换上新的${what}${out.stopped ? '，已停止' : ''}`;
                         if (out.userPaused !== undefined && !out.paused) {
-                            msg += `，已暂停。要接着跑就打开第 ${out.userPaused + 1} 层，勾「改到最后」再点一次`;
+                            msg += `，已暂停。要接着跑就打开第 ${out.userPaused + 1} 层，勾「往后改」再点一次`;
                             State.selected = out.userPaused;
                         }
                         if (out.paused) {
                             const at = out.paused.index + 1;
                             msg += out.paused.partial
-                                ? `。第 ${at} 层有内容没放进去（${out.paused.error}），已暂停在这层，后面的层没动。处理好后在第 ${at} 层或第 ${at + 1} 层再勾「改到最后」接着跑`
-                                : `。第 ${at} 层没换成（${out.paused.error}），保留原来的，已暂停，后面的层没动。处理好后在第 ${at} 层再勾「改到最后」接着跑`;
+                                ? `。第 ${at} 层有内容没放进去（${out.paused.error}），已暂停在这层，后面的层没动。处理好后在第 ${at} 层或第 ${at + 1} 层再勾「往后改」接着跑`
+                                : `。第 ${at} 层没换成（${out.paused.error}），保留原来的，已暂停，后面的层没动。处理好后在第 ${at} 层再勾「往后改」接着跑`;
                             State.selected = out.paused.index;
                         }
                         log(msg);
@@ -7731,7 +7740,7 @@ onmessage = async (e) => {
                 if (e.running) return toast('正在处理中，先暂停再改', 'warning');
                 let nr;
                 try {
-                    nr = e.manualEditLayer(i, { title: $('nim-medit-title').value, body: $('nim-medit-body').value, summary: $('nim-medit-sum').value, tags: $('nim-medit-tags').value });
+                    nr = e.manualEditLayer(i, { title: $('nim-medit-title').value, body: $('nim-medit-body').value, summary: $('nim-medit-sum').value, tags: $('nim-medit-tags').value, nsfw: $('nim-medit-nsfw') ? $('nim-medit-nsfw').checked : undefined });
                 } catch (err) {
                     return toast(err.message, 'error');
                 }
