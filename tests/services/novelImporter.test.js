@@ -1599,6 +1599,47 @@ describe('运行引擎', () => {
         await expect(engine.regenJsonRange(2, '', { part: ['表格'], to: 1 })).rejects.toThrow('结束层');
     });
 
+    it('色情标记：提示词要 <色情>，判「是」的层楼层标题末尾加 🔞；补判、手动勾都能改', async () => {
+        const { engine, calls } = makeEngine((layer, last) => {
+            if (/只按要求输出这一层的/.test(last)) return /第 3 层已经定稿/.test(last) ? '<色情>是</色情>' : '<色情>否</色情>';
+            return normal(layer) + (layer === 1 ? '\n<色情>是</色情>' : layer === 0 ? '\n<色情>否</色情>' : '');
+        });
+        await engine.run();
+        expect(calls[0].messages[calls[0].messages.length - 1].content).toContain('<色情>');
+        const h = () => engine.renderFloors().map((f) => f.heading);
+        expect(h()[0]).not.toContain('🔞');
+        expect(h()[1].endsWith('🔞')).toBe(true);
+        expect(h()[2]).not.toContain('🔞');
+        // 楼层里不多出 <色情> 标签
+        expect(engine.renderFloors()[1].extras.join('')).not.toContain('色情');
+        // 只补判色情：提示词不带 JSON 任务，世界书表格不动
+        const wbBefore = JSON.stringify(engine.exportWorldbook());
+        const out = await engine.regenJsonRange(0, '', { part: ['色情'] });
+        expect(out.done).toEqual([0, 1, 2]);
+        const last = calls[calls.length - 1].messages.map((m) => m.content).join('\n');
+        expect(last).toContain('<色情>');
+        expect(last).not.toContain('JSON.parse');
+        expect(h()[1]).not.toContain('🔞');
+        expect(h()[2].endsWith('🔞')).toBe(true);
+        expect(JSON.stringify(engine.exportWorldbook())).toBe(wbBefore);
+        expect(engine.results[2].undo[engine.results[2].undo.length - 1].label).toBe('只重新输出色情');
+        // 手动勾
+        engine.manualEditLayer(0, { nsfw: true });
+        expect(h()[0].endsWith('🔞')).toBe(true);
+        expect(engine.results[0].raw).toContain('<色情>是</色情>');
+        engine.manualEditLayer(0, { nsfw: false });
+        expect(h()[0]).not.toContain('🔞');
+    });
+
+    it('色情标记可以关掉、换符号；<色情> 内容的判读', () => {
+        const p = (x) => C.parseLayerResponse(`<bt>t</bt><摘要>s</摘要><补丁></补丁><色情>${x}</色情>`, {}).nsfw;
+        expect(p('是')).toBe(true);
+        expect(p('「否」')).toBe(false);
+        expect(p('没有')).toBe(false);
+        expect(p('看不出')).toBe(null);
+        expect(C.parseLayerResponse('<bt>t</bt><摘要>s</摘要><补丁></补丁>', {}).nsfw).toBe(null);
+    });
+
     it('改到最后时某层没换成或有 JSON 用不上：停在那层，后面的层不动', async () => {
         let mode = 'bad';
         const { engine } = makeEngine((layer, last) => {
