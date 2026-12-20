@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.2';
+    const VERSION = '1.8.3';
 
     // ============================================
     // 默认配置
@@ -4763,9 +4763,13 @@ ${blocks}`;
 
         /** 只让 AI 重新输出 JSON 的提示词：用这层处理完的正文当原文，不再要正文 */
         let jsonWbNames = [];
-        /** 只重新输出哪几段：all 三段都要；table 只要表格；worldbook 只要世界书 */
+        /** 只重新输出哪几段：all 三段都要；table 只要表格；worldbook 只要世界书；也可以传段名数组（比如 ['世界书', '表格']）多选 */
         const JSON_PART_TAGS = { all: JSON_TAGS, table: ['表格'], worldbook: ['世界书'] };
         function jsonPartTags(part) {
+            if (Array.isArray(part)) {
+                const picked = JSON_TAGS.filter((t) => part.includes(t));
+                return picked.length ? picked : JSON_TAGS;
+            }
             return JSON_PART_TAGS[part] || JSON_TAGS;
         }
         function buildJsonOnlyPrompt(i, st, extraPrompt, part = 'all') {
@@ -4828,8 +4832,11 @@ ${blocks}`;
             if (E.running) throw new Error('正在处理中');
             if (E.editing.size) throw new Error(`第 ${[...E.editing].map((x) => x + 1).join('、')} 层正在按要求改，等改完再来`);
             const todo = [];
-            for (let k = from; k < E.layers.length; k++) if (E.results[k] && E.results[k].status === 'done') todo.push(k);
-            if (!todo.length) throw new Error('这层往后没有完成的层');
+            // opts.to：改到第几层为止（从 0 数，含这层）；不给就到最后一层
+            const last = Number.isInteger(opts.to) ? Math.min(opts.to, E.layers.length - 1) : E.layers.length - 1;
+            if (last < from) throw new Error('结束层不能在开始层前面');
+            for (let k = from; k <= last; k++) if (E.results[k] && E.results[k].status === 'done') todo.push(k);
+            if (!todo.length) throw new Error(Number.isInteger(opts.to) ? '这几层里没有完成的层' : '这层往后没有完成的层');
             E.running = true;
             E.stopRequested = false;
             E.pauseRequested = false;
@@ -4951,7 +4958,7 @@ ${blocks}`;
             }
             if (!tags.includes('世界书') && op.worldbook) parsed.worldbook = op.worldbook;
             if (!tags.includes('表格') && op.tableOps) parsed.tableOps = op.tableOps;
-            if (part !== 'all') parsed.warnings = parsed.warnings.filter((w) => tags.some((t) => String(w).includes(t)));
+            if (tags.length < JSON_TAGS.length) parsed.warnings = parsed.warnings.filter((w) => tags.some((t) => String(w).includes(t)));
             Object.assign(r, { raw, parsed, warnings: parsed.warnings, providedNames: uniq([...(old.providedNames || []), ...wbNames]) });
             try {
                 if (tags.includes('世界书')) await mergeUnseenEntries(i, st, parsed, r);
@@ -4964,7 +4971,7 @@ ${blocks}`;
             r.tableLog = c.out.tableLog;
             r.divergenceStart = c.out.divergenceStart;
             r.inDivergence = c.out.inDivergence;
-            pushUndo(r, old, part === 'table' ? '只重新输出表格' : part === 'worldbook' ? '只重新输出世界书' : '只重新输出 JSON');
+            pushUndo(r, old, tags.length === JSON_TAGS.length ? '只重新输出 JSON' : `只重新输出${tags.join('、')}`);
             // 换成新对象，重放缓存会从这层往后重新算
             E.results[i] = r;
             emit('layer-done', { index: i, result: r, json: true });

@@ -7346,10 +7346,10 @@ onmessage = async (e) => {
                 const bad = r.warnings && r.warnings.length;
                 pWb += `<details class="nim-fold"${bad ? ' open' : ''}><summary>只让 AI 重新输出这部分（正文不动）${bad ? '<span class="nim-muted">：这层有 JSON 没用上</span>' : ''}</summary>
               <textarea id="nim-json-fb" class="nim-input nim-textarea" rows="3" placeholder="可留空。例如：表格 JSON 里的字符串引号要转义；世界书补上花恋的身高"></textarea>
-              <div class="nim-row"><label class="nim-muted">要哪些：</label><select id="nim-json-part" class="nim-input" style="width:auto"><option value="all">三段都要（改写判定、世界书、表格）</option><option value="table">只要表格</option><option value="worldbook">只要世界书</option></select></div>
-              <div class="nim-row"><label class="nim-muted"><input type="checkbox" id="nim-json-tail"> 从这层一直改到最后一层（一层接一层自动跑）</label></div>
+              <div class="nim-row"><span class="nim-muted">要哪些（可多选）：</span><label class="nim-muted"><input type="checkbox" class="nim-json-part" value="改写判定" checked> 改写判定</label><label class="nim-muted"><input type="checkbox" class="nim-json-part" value="世界书" checked> 世界书</label><label class="nim-muted"><input type="checkbox" class="nim-json-part" value="表格" checked> 表格</label></div>
+              <div class="nim-row"><label class="nim-muted"><input type="checkbox" id="nim-json-tail"> 从这层一直往后改（一层接一层自动跑），改到第</label><input type="number" id="nim-json-to" class="nim-input" style="width:5.5em" min="${i + 1}" max="${e.layers.length}" value="${e.layers.length}"><span class="nim-muted">层（共 ${e.layers.length} 层）</span></div>
               <div class="nim-row"><label class="nim-muted"><input type="checkbox" id="nim-json-preset"> 套用酒馆预设（AI 拒绝时再勾）</label></div>
-              <div class="nim-row"><button id="nim-json-go" class="nim-btn sm">只重新输出这部分</button><span class="nim-muted">正文不动；不勾「改到最后」时之后的层保留</span></div>
+              <div class="nim-row"><button id="nim-json-go" class="nim-btn sm">只重新输出这部分</button><span class="nim-muted">正文不动；不勾「往后改」时之后的层保留</span></div>
             </details>`;
             }
             const tagText = (e.layerTagBlocks ? e.layerTagBlocks(i) : []).join('\n\n');
@@ -7501,17 +7501,22 @@ onmessage = async (e) => {
                 if (e.running) return toast('正在处理中，先暂停再重做', 'warning');
                 const extra = $('nim-json-fb').value.trim();
                 const usePreset = $('nim-json-preset').checked;
-                const part = ($('nim-json-part') && $('nim-json-part').value) || 'all';
+                const part = [...document.querySelectorAll('.nim-json-part')].filter((x) => x.checked).map((x) => x.value);
+                if (!part.length) return toast('至少勾一段（改写判定、世界书、表格）', 'warning');
                 const tail = $('nim-json-tail') && $('nim-json-tail').checked;
-                const what = { all: 'JSON', table: '表格', worldbook: '世界书' }[part] || 'JSON';
+                const what = part.length === 3 ? 'JSON' : part.join('、');
+                // 改到第几层：界面上从 1 数，引擎从 0 数；空着或超出就到最后一层
+                const toN = parseInt(($('nim-json-to') && $('nim-json-to').value) || '', 10);
+                const to = Number.isFinite(toN) ? Math.min(Math.max(toN, 1), e.layers.length) - 1 : e.layers.length - 1;
+                if (tail && to < i) return toast(`结束层不能比第 ${i + 1} 层还靠前`, 'warning');
                 collectFields();
                 // 点过停止后这个标记还留着，不清掉请求一发就会被当成已停止
                 State.stopped = false;
                 jsonBtn.disabled = true;
                 if (tail) {
-                    log(`从第 ${i + 1} 层到最后一层只重新输出${what}${extra ? `：${extra}` : ''}`);
+                    log(`从第 ${i + 1} 层到第 ${to + 1} 层只重新输出${what}${extra ? `：${extra}` : ''}`);
                     try {
-                        const job = e.regenJsonRange(i, extra, { usePreset, part }, (k, res) => {
+                        const job = e.regenJsonRange(i, extra, { usePreset, part, to }, (k, res) => {
                             log(res.ok ? `第 ${k + 1} 层${what}已换上${res.result.warnings && res.result.warnings.length ? `（${res.result.warnings.join('；')}）` : ''}` : `第 ${k + 1} 层${what}没换成：${res.error}`);
                             saveProgress();
                             renderAll();
@@ -7520,14 +7525,14 @@ onmessage = async (e) => {
                         const out = await job;
                         let msg = `${out.done.length}/${out.total} 层已换上新的${what}${out.stopped ? '，已停止' : ''}`;
                         if (out.userPaused !== undefined && !out.paused) {
-                            msg += `，已暂停。要接着跑就打开第 ${out.userPaused + 1} 层，勾「改到最后」再点一次`;
+                            msg += `，已暂停。要接着跑就打开第 ${out.userPaused + 1} 层，勾「往后改」再点一次`;
                             State.selected = out.userPaused;
                         }
                         if (out.paused) {
                             const at = out.paused.index + 1;
                             msg += out.paused.partial
-                                ? `。第 ${at} 层有内容没放进去（${out.paused.error}），已暂停在这层，后面的层没动。处理好后在第 ${at} 层或第 ${at + 1} 层再勾「改到最后」接着跑`
-                                : `。第 ${at} 层没换成（${out.paused.error}），保留原来的，已暂停，后面的层没动。处理好后在第 ${at} 层再勾「改到最后」接着跑`;
+                                ? `。第 ${at} 层有内容没放进去（${out.paused.error}），已暂停在这层，后面的层没动。处理好后在第 ${at} 层或第 ${at + 1} 层再勾「往后改」接着跑`
+                                : `。第 ${at} 层没换成（${out.paused.error}），保留原来的，已暂停，后面的层没动。处理好后在第 ${at} 层再勾「往后改」接着跑`;
                             State.selected = out.paused.index;
                         }
                         log(msg);

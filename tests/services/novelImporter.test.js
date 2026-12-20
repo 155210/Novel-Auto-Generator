@@ -1576,6 +1576,29 @@ describe('运行引擎', () => {
         expect(engine.results[2].undo[engine.results[2].undo.length - 1].label).toBe('只重新输出表格');
     });
 
+    it('多选两段（世界书 + 表格）并指定改到第几层：只发这两段，结束层之后的层不动', async () => {
+        const seen = [];
+        const { engine } = makeEngine((layer, last) => {
+            if (/只按要求输出这一层的/.test(last)) {
+                seen.push(last);
+                return `<世界书>{}</世界书>\n<表格>{"事件历史": [{"操作": "插入", "数据": {"事件": "重写事件${seen.length}"}}]}</表格>`;
+            }
+            return normal(layer);
+        });
+        await engine.run();
+        const third = engine.results[2];
+        const out = await engine.regenJsonRange(0, '', { part: ['表格', '世界书'], to: 1 });
+        expect(out.done).toEqual([0, 1]);
+        expect(out.total).toBe(2);
+        expect(seen.length).toBe(2);
+        expect(seen[0]).toContain('<世界书>JSON');
+        expect(seen[0]).toContain('<表格>JSON');
+        expect(seen[0]).not.toContain('<改写判定>{');
+        expect(engine.results[2]).toBe(third);
+        expect(engine.results[1].undo[engine.results[1].undo.length - 1].label).toBe('只重新输出世界书、表格');
+        await expect(engine.regenJsonRange(2, '', { part: ['表格'], to: 1 })).rejects.toThrow('结束层');
+    });
+
     it('改到最后时某层没换成或有 JSON 用不上：停在那层，后面的层不动', async () => {
         let mode = 'bad';
         const { engine } = makeEngine((layer, last) => {
