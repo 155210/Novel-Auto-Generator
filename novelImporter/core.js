@@ -2985,13 +2985,16 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
         // · 第一列是名字的表（列名带「名」或 name，比如角色名）：一个名字只有一行
         // · 其余的（比如任务表，第一列是「角色」）：按老规矩走，明说「插入」就新增一行
         const filled = (d) => Object.fromEntries(Object.entries(d).filter(([, v]) => v !== ''));
-        /** b 里写了的格子和 a 比：same 相同的格数，clash 两边都有内容却不一样的格数（第一列不算） */
+        /** b 里写了的格子和 a 比：same 相同的格数，clash 两边都有内容却不一样的格数（第一列不算），what 第二列是不是两边都写了却不一样 */
         const compare = (a, b) => {
-            const m = { same: 0, clash: 0 };
+            const m = { same: 0, clash: 0, what: false };
             for (const [c, v] of Object.entries(b)) {
                 if (Number(c) === 0 || v === '' || a[c] === undefined || a[c] === '') continue;
                 if (nameKey(a[c]) === nameKey(v)) m.same++;
-                else m.clash++;
+                else {
+                    m.clash++;
+                    if (Number(c) === 1) m.what = true;
+                }
             }
             return m;
         };
@@ -3152,11 +3155,11 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             }
             if (key && !data[0]) data[0] = key;
             // 本层已经插入过同一行：并进去（留空的不覆盖）。同一行 = 名字相同；多行表还要「物品名」相同；
-            // 其余的表名字相同但内容对不上（同一个人的两个任务）算两行
+            // 其余的表名字相同、第二列（任务表的「任务」）两条都写了却不一样的，是同一个人的两件事，算两行
             const slot = pending.get(tb.index) || pending.set(tb.index, new Map()).get(tb.index);
             const pk = key ? rowName(nameParts(key)[0]) + (idCol > 0 ? `\u0001${nameKey(data[idCol])}` : '') : `__${actions.length}`;
             const same = slot.get(pk) || slot.set(pk, []).get(pk);
-            const prev = idCol > 0 || strict ? same[0] : same.find((a) => !compare(a.data, data).clash);
+            const prev = idCol > 0 || strict ? same[0] : same.find((a) => !compare(a.data, data).what);
             if (prev) {
                 for (const [c, v] of Object.entries(data)) if (v !== '' || prev.data[c] === undefined) prev.data[c] = v;
             } else {
