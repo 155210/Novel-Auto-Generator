@@ -6698,6 +6698,17 @@ onmessage = async (e) => {
         </div></div>`;
     }
 
+    function tableViewHtml() {
+        return `<div id="nim-tbv" class="nim-sheet" hidden><div class="nim-sheet-box nim-tbv-box" role="dialog" aria-label="查看记忆表格">
+          <div class="nim-sheet-head"><b>记忆表格</b><button class="nim-icon-btn" data-tbv="close" title="关闭">✕</button></div>
+          <div class="nim-tbv-bar">
+            <div id="nim-tbv-tabs" class="nim-tbv-tabs"></div>
+            <div class="nim-row"><input id="nim-tbv-q" class="nim-input nim-grow" placeholder="搜这张表里的内容"><button id="nim-tbv-all" class="nim-btn sm ghost">全部展开</button><button id="nim-tbv-mode" class="nim-btn sm ghost">表格样式</button></div>
+          </div>
+          <div id="nim-tbv-rows" class="nim-sheet-body"></div>
+        </div></div>`;
+    }
+
     function presetEditHtml() {
         return `<div id="nim-pe" class="nim-sheet" hidden><div class="nim-sheet-box" role="dialog" aria-label="编辑预设条目">
           <div class="nim-sheet-head"><b>编辑条目</b><button class="nim-icon-btn" data-pe="cancel" title="关闭">✕</button></div>
@@ -8687,7 +8698,8 @@ onmessage = async (e) => {
         else if (t.closest('[data-wbt-clean]')) openWbClean();
     }
 
-    /** 导出页：最新表格（处理完的最后一层之后的状态） */
+    /** 导出页：最新表格（处理完的最后一层之后的状态）。这里只列表名和行数，内容在单独的表格窗口里看：
+     *  长单元格一次全铺开，几十层后就有几千个大格子，手机上打开会卡住 */
     function renderViewTables() {
         const box = $('nim-view-tb-body');
         if (!box) return;
@@ -8705,15 +8717,136 @@ onmessage = async (e) => {
             box.innerHTML = '<div class="nim-muted">没有启用表格，或者还没有处理完的层</div>';
             return;
         }
-        box.innerHTML = tables
-            .map((t) => {
-                const [cols = [], ...rows] = t.data || [];
-                const body = rows.length
-                    ? `<div class="nim-tb-scroll"><table class="nim-bd nim-tb-view"><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr>${rows.map((r) => `<tr>${cols.map((_, k) => `<td>${esc(r[k] ?? '')}</td>`).join('')}</tr>`).join('')}</table></div>`
-                    : '<div class="nim-muted">空</div>';
-                return `<details class="nim-fold"${rows.length ? ' open' : ''}><summary>${esc(t.name)} <span class="nim-muted">${rows.length} 行</span></summary>${body}</details>`;
+        box.innerHTML = `<div class="nim-row" style="flex-wrap:wrap">${tables
+            .map((t, i) => `<button class="nim-chip" data-tbv-open="${i}">${esc(t.name)} <span class="nim-chip-n">${Math.max(0, (t.data || []).length - 1)}</span></button>`)
+            .join('')}</div><div class="nim-muted">点表名打开表格窗口：长内容先折叠，点一行才展开，能搜索。</div>`;
+    }
+
+    // ---- 表格窗口：一次只显示一张表、一页行，长单元格先截短，点了才展开 ----
+    const TBV_PAGE = 30;
+    const TBV_CUT = 60;
+    const tbvUi = { tables: [], cur: 0, q: '', shown: TBV_PAGE, open: new Set(), all: false, mode: 'card' };
+
+    function openTableView(idx = 0) {
+        if (!$('nim-tbv')) return;
+        try {
+            tbvUi.tables = State.engine ? State.engine.exportTables() : [];
+        } catch (err) {
+            return toast(err.message || String(err), 'error');
+        }
+        if (!tbvUi.tables.length) return toast('没有启用表格，或者还没有处理完的层', 'warning');
+        tbvUi.cur = Math.min(Math.max(0, Number(idx) || 0), tbvUi.tables.length - 1);
+        tbvUi.shown = TBV_PAGE;
+        tbvUi.open = new Set();
+        $('nim-tbv').hidden = false;
+        renderTableView();
+    }
+
+    function hideTableView() {
+        const el = $('nim-tbv');
+        if (el) el.hidden = true;
+        tbvUi.tables = []; // 别一直占着内存
+    }
+
+    /** 截短到 n 字：只截文字，不让几千字的格子进页面 */
+    function tbvCut(v, n = TBV_CUT) {
+        const s = String(v ?? '');
+        return s.length > n ? `${esc(s.slice(0, n))}<span class="nim-muted">…（${fmtNum(s.length)} 字）</span>` : esc(s);
+    }
+
+    function tbvRows() {
+        const t = tbvUi.tables[tbvUi.cur];
+        const [, ...rows] = (t && t.data) || [];
+        const q = tbvUi.q.trim();
+        const list = rows.map((r, k) => ({ r, k }));
+        return q ? list.filter(({ r }) => r.some((c) => String(c ?? '').includes(q))) : list;
+    }
+
+    function renderTableView() {
+        const t = tbvUi.tables[tbvUi.cur];
+        if (!t || !$('nim-tbv')) return;
+        $('nim-tbv-tabs').innerHTML = tbvUi.tables
+            .map((x, i) => `<button class="nim-chip ${i === tbvUi.cur ? 'on' : ''}" data-tbv-tab="${i}">${esc(x.name)} <span class="nim-chip-n">${Math.max(0, (x.data || []).length - 1)}</span></button>`)
+            .join('');
+        $('nim-tbv-mode').textContent = tbvUi.mode === 'card' ? '表格样式' : '卡片样式';
+        $('nim-tbv-all').textContent = tbvUi.all ? '长内容折叠' : '全部展开';
+        renderTableViewRows();
+    }
+
+    function renderTableViewRows() {
+        const box = $('nim-tbv-rows');
+        const t = tbvUi.tables[tbvUi.cur];
+        if (!box || !t) return;
+        const cols = (t.data && t.data[0]) || [];
+        const list = tbvRows();
+        const page = list.slice(0, tbvUi.shown);
+        const q = tbvUi.q.trim();
+        const head = `<div class="nim-muted">${q ? `搜到 ${list.length} 行 / 共 ${(t.data || []).length - 1} 行` : `共 ${list.length} 行`}${list.length > page.length ? `，先显示前 ${page.length} 行` : ''}。点一行展开全部内容，再点收起。</div>`;
+        let body;
+        if (!list.length) body = `<div class="nim-muted">${q ? '没有搜到' : '空表'}</div>`;
+        else if (tbvUi.mode === 'grid') body = `<div class="nim-tb-scroll"><table class="nim-bd nim-tb-view nim-tbv-grid"><tr><th class="nim-num">#</th>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr>${page.map(({ r, k }) => tbvRowHtml(r, k, cols)).join('')}</table></div>`;
+        else body = page.map(({ r, k }) => tbvRowHtml(r, k, cols)).join('');
+        const more = list.length > page.length ? `<div class="nim-row"><button class="nim-btn sm" data-tbv-more="1">再显示 ${Math.min(TBV_PAGE, list.length - page.length)} 行（还有 ${list.length - page.length} 行）</button><button class="nim-btn sm ghost" data-tbv-more="all">显示全部</button></div>` : '';
+        box.innerHTML = head + body + more;
+    }
+
+    /** 一行：卡片（每格一行，超长的截短）或表格的一行；展开时才放全文 */
+    function tbvRowHtml(r, k, cols) {
+        const open = tbvUi.all || tbvUi.open.has(k);
+        if (tbvUi.mode === 'grid') return `<tr data-tbv-row="${k}" class="${open ? 'is-open' : ''}"><td class="nim-num">${k}</td>${cols.map((_, j) => `<td>${open ? esc(r[j] ?? '') : tbvCut(r[j], 30)}</td>`).join('')}</tr>`;
+        const cells = cols
+            .map((c, j) => {
+                if (j === 0) return '';
+                const v = String(r[j] ?? '');
+                if (open) return `<div class="nim-tbv-cell"><span class="nim-tbv-k">${esc(c)}</span>${esc(v)}</div>`;
+                const n = v.length > 30 ? `<span class="nim-tbv-n">${fmtNum(v.length)} 字</span>` : '';
+                return `<div class="nim-tbv-cell"><span class="nim-tbv-k">${esc(c)}</span><span class="nim-tbv-v">${esc(v.slice(0, 120))}${v.length > 120 ? '…' : ''}</span>${n}</div>`;
             })
             .join('');
+        return `<div class="nim-tbv-card ${open ? 'is-open' : ''}" data-tbv-row="${k}"><div class="nim-tbv-title"><span class="nim-muted">#${k}</span><span class="nim-tbv-v">${open ? esc(r[0] ?? '') : tbvCut(r[0], 40)}</span><span class="nim-tbv-chev">${open ? '收起' : '展开'}</span></div>${cells}</div>`;
+    }
+
+    function onTableViewClick(ev) {
+        const t = ev.target;
+        if (t === $('nim-tbv') || t.closest('[data-tbv="close"]')) return hideTableView();
+        const tab = t.closest('[data-tbv-tab]');
+        if (tab) {
+            tbvUi.cur = Number(tab.dataset.tbvTab);
+            tbvUi.shown = TBV_PAGE;
+            tbvUi.open = new Set();
+            renderTableView();
+            $('nim-tbv-rows').scrollTop = 0;
+            return;
+        }
+        if (t.closest('#nim-tbv-mode')) {
+            tbvUi.mode = tbvUi.mode === 'card' ? 'grid' : 'card';
+            return renderTableView();
+        }
+        if (t.closest('#nim-tbv-all')) {
+            tbvUi.all = !tbvUi.all;
+            tbvUi.open = new Set();
+            return renderTableView();
+        }
+        const more = t.closest('[data-tbv-more]');
+        if (more) {
+            tbvUi.shown = more.dataset.tbvMore === 'all' ? Infinity : tbvUi.shown + TBV_PAGE;
+            return renderTableViewRows();
+        }
+        const row = t.closest('[data-tbv-row]');
+        if (row && !tbvUi.all) {
+            // 选中文字复制时别把行收起来
+            if (String(window.getSelection?.() || '').length) return;
+            const k = Number(row.dataset.tbvRow);
+            if (tbvUi.open.has(k)) tbvUi.open.delete(k);
+            else tbvUi.open.add(k);
+            // 只换这一行，别的行不动，滚动位置也不跳
+            const t = tbvUi.tables[tbvUi.cur];
+            const r = t && t.data[k + 1];
+            if (!r) return renderTableViewRows();
+            const tmp = document.createElement(tbvUi.mode === 'grid' ? 'tbody' : 'div');
+            tmp.innerHTML = tbvRowHtml(r, k, t.data[0] || []);
+            row.replaceWith(tmp.firstElementChild);
+        }
     }
 
     function readMetaInputs() {
@@ -9240,6 +9373,7 @@ onmessage = async (e) => {
   ${catEditHtml()}
   ${cleanLogHtml()}
   ${wbToolHtml()}
+  ${tableViewHtml()}
   ${replacePreviewHtml()}
   ${glossaryHtml()}
   ${ledgerHtml()}
@@ -9659,6 +9793,26 @@ select.nim-input{appearance:auto;}
 .nim-bd .nim-num{text-align:right;white-space:nowrap;}
 .nim-tb-scroll{overflow-x:auto;max-width:100%;}
 .nim-tb-view td,.nim-tb-view th{min-width:4em;max-width:16em;vertical-align:top;white-space:pre-wrap;word-break:break-word;}
+.nim-tb-view tr[data-tbv-row]{cursor:pointer;}
+.nim-tb-view tr.is-open td{background:var(--surface2);}
+.nim-sheet-box.nim-tbv-box{width:min(1100px,100%);height:100%;}
+.nim-tbv-bar{display:flex;flex-direction:column;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);}
+.nim-tbv-tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;}
+.nim-tbv-tabs .nim-chip{flex:none;}
+#nim-tbv-rows{gap:8px;}
+#nim-tbv-rows>*{flex:none;}
+.nim-tbv-grid td,.nim-tbv-grid th{min-width:9em;max-width:24em;}
+.nim-tbv-grid td.nim-num,.nim-tbv-grid th.nim-num{min-width:2em;}
+.nim-tbv-card{padding:8px 10px;border-radius:10px;background:var(--surface2);font-size:13px;word-break:break-word;cursor:pointer;flex:none;}
+.nim-tbv-card.is-open{outline:1px solid var(--line2);}
+.nim-tbv-title{display:flex;gap:6px;align-items:baseline;font-weight:600;margin-bottom:2px;min-width:0;}
+.nim-tbv-title .nim-tbv-v{min-width:0;}
+.nim-tbv-chev{margin-left:auto;font-weight:400;font-size:11px;color:var(--muted);flex:none;}
+.nim-tbv-cell{line-height:1.5;display:flex;align-items:baseline;min-width:0;}
+.nim-tbv-cell .nim-tbv-v{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.nim-tbv-n{flex:none;margin-left:6px;font-size:11px;color:var(--muted);}
+.nim-tbv-card.is-open .nim-tbv-cell{display:block;white-space:pre-wrap;margin-top:2px;}
+.nim-tbv-k{flex:none;color:var(--accent2);margin-right:6px;font-size:12px;}
 .nim-keep-later{display:flex;align-items:center;gap:6px;margin:6px 0;font-size:12px;}
 .nim-cl-mark{background:rgba(240,100,100,.25);color:var(--text);border-radius:3px;padding:0 2px;}
 .nim-wr-to{background:rgba(80,200,120,.25);color:var(--text);border-radius:3px;padding:0 2px;margin-left:2px;text-decoration:none;}
@@ -10513,6 +10667,16 @@ button.nim-step:hover{background:var(--surface2);}
         on('nim-carry-view', 'click', openCarryView);
         $('nim-view-wb')?.addEventListener('toggle', (ev) => ev.target.open && renderViewWorldbook());
         $('nim-view-tb')?.addEventListener('toggle', (ev) => ev.target.open && renderViewTables());
+        $('nim-view-tb-body')?.addEventListener('click', (ev) => {
+            const b = ev.target.closest('[data-tbv-open]');
+            if (b) openTableView(b.dataset.tbvOpen);
+        });
+        $('nim-tbv')?.addEventListener('click', onTableViewClick);
+        on('nim-tbv-q', 'input', () => {
+            tbvUi.q = $('nim-tbv-q').value;
+            tbvUi.shown = TBV_PAGE;
+            renderTableViewRows();
+        });
         on('nim-view-wb-q', 'input', renderViewWorldbook);
         $('nim-view-wb-body')?.addEventListener('click', onViewWbClick);
         $('nim-wbt').addEventListener('click', onWbtClick);
