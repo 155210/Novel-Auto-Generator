@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.5';
+    const VERSION = '1.8.6';
 
     // ============================================
     // 默认配置
@@ -164,6 +164,8 @@
     const DEFAULT_TABLE_ROLES = {
         singleRow: ['时空表格'],
         appendOnly: ['事件历史', '重要事件历史表格'],
+        // 同一个人可以占多行的表：「表名」或「表名：用来区分各行的列名」（一个人的几件物品靠物品名分开）
+        multiRow: ['重要物品表格：物品名'],
         eventTable: '事件历史',
         summaryTable: '大总结',
         summaryThreshold: 20,
@@ -908,8 +910,10 @@ ${cats.some((c) => c.name === '角色') ? PERSONA_GUIDE + '\n' : ''}${custom ? c
                     .replace(/\s+/g, ' ')
                     .slice(0, 600);
                 let kind = '主键为第一列，同主键的行会被更新';
+                const idCol = multiRowIdCol(tb, roles);
                 if (roles.singleRow.includes(tb.name)) kind = '只保留一行，输出当前最新状态即可';
                 else if (roles.appendOnly.includes(tb.name)) kind = '只能插入，不能更新或删除';
+                else if (idCol > 0) kind = `同一个「${tb.columns[0]}」可以有多行，靠「${tb.columns[idCol]}」区分：两样都相同的行会被更新，否则新增一行；更新、删除某一行时数据里要写上「${tb.columns[idCol]}」`;
                 if (tb.name === roles.summaryTable) kind = '由程序在需要时单独要求填写，平时不要输出';
                 return `- [${tb.index}:${tb.name}]（列：${tb.columns.join('、')}）：${kind}。${notes}`;
             })
@@ -922,6 +926,7 @@ ${cats.some((c) => c.name === '角色') ? PERSONA_GUIDE + '\n' : ''}${custom ? c
         return `## 记忆表格任务
 根据本层正文更新下列表格。这是导入原著，不是聊天：
 - 只填原文明确写出的信息；原文没写的列留空字符串，不要编造，不要随机生成数值
+- 更新已有的行时，留空的列会保持原来的内容；确实要清掉某一格就写「无」
 - 「${roles.eventTable}」本层插入 ${roles.eventsPerLayer} 行，按时间顺序概括本层的重要事件，每行 30 到 50 字，必须有主语
 - 单元格里不要用逗号和双引号，语义分隔用 /
 ${custom ? custom + '\n' : ''}${mtBlock}表格定义：
@@ -2185,25 +2190,38 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
         return target;
     }
 
-    /** 长的先换，避免「阿诺斯·沃勒迪戈」被「阿诺斯」先截掉一半 */
-    function applyAliases(text, aliases, target, protect = []) {
+    /**
+     * 换主角称呼的函数：称呼清单、要保护的名字只整理一次，正则只编一次。
+     * 表格几千个格子、世界书几百条要逐个换的地方用它；每个格子都重新整理一遍的话，几十层后光换称呼就要卡上一两秒。
+     * 长的先换，避免「阿诺斯·沃勒迪戈」被「阿诺斯」先截掉一半
+     */
+    function aliasApplier(aliases, target, protect = []) {
         // 本身已经含着替换目标的称呼（「{{user}}哥」）不用再换：换了会把后面的字吞掉（「{{user}}哥哥」变「{{user}}哥」）
         const list = uniq(aliases || []).filter((a) => a && a !== target && !a.includes(target)).sort((a, b) => b.length - a.length);
-        if (!list.length || !target || !text) return text;
+        if (!list.length || !target) return (text) => text;
         // 别人的名字里正好含着主角的称呼（「张三丰」里有「张三」）：先把别人的名字整个保护起来，换完再放回去
         const guard = uniq(protect || [])
             .filter((n) => n && !list.includes(n) && list.some((a) => n.length > a.length && n.includes(a)))
             .sort((a, b) => b.length - a.length);
-        let out = String(text);
-        const held = [];
-        if (guard.length) {
-            out = out.replace(new RegExp(guard.map(escapeRegExp).join('|'), 'g'), (m) => {
-                held.push(m);
-                return `\uE010${held.length - 1}\uE011`;
-            });
-        }
-        out = out.replace(new RegExp(list.map(escapeRegExp).join('|'), 'g'), (m) => aliasReplacement(m, target, list));
-        return held.length ? out.replace(/\uE010(\d+)\uE011/g, (_, k) => held[Number(k)]) : out;
+        const guardRe = guard.length ? new RegExp(guard.map(escapeRegExp).join('|'), 'g') : null;
+        const re = new RegExp(list.map(escapeRegExp).join('|'), 'g');
+        return (text) => {
+            if (!text) return text;
+            let out = String(text);
+            const held = [];
+            if (guardRe) {
+                out = out.replace(guardRe, (m) => {
+                    held.push(m);
+                    return `\uE010${held.length - 1}\uE011`;
+                });
+            }
+            out = out.replace(re, (m) => aliasReplacement(m, target, list));
+            return held.length ? out.replace(/\uE010(\d+)\uE011/g, (_, k) => held[Number(k)]) : out;
+        };
+    }
+
+    function applyAliases(text, aliases, target, protect = []) {
+        return aliasApplier(aliases, target, protect)(text);
     }
 
     /** 世界书「角色」里别人的名字和别称：程序换主角称呼时用来防误换 */
@@ -2361,7 +2379,19 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
     }
 
     function mergeWorldbook(wb, delta, opts = {}) {
-        const out = clone(wb || {});
+        // 不整本深拷贝：只拷贝这次动到的分类和条目，没动的和传进来的共用同一份（传进来的那本不会被改）。
+        // 以前每层整本拷贝一次，几百层的书光世界书的历史状态就要占几百 MB 内存。
+        // 所以拿到结果的人不能原地改它，要改先自己 clone 一份
+        const out = { ...(wb || {}) };
+        const ownCats = new Set();
+        const ownEntries = new Set();
+        const catOf = (category) => {
+            if (!ownCats.has(category)) {
+                out[category] = { ...(out[category] || {}) };
+                ownCats.add(category);
+            }
+            return out[category];
+        };
         const provided = opts.providedNames || new Set();
         const allowed = opts.categories ? new Set(opts.categories) : null;
         const log = [];
@@ -2371,7 +2401,7 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
                 log.push({ type: 'skip', category, reason: '分类未启用' });
                 continue;
             }
-            out[category] = out[category] || {};
+            catOf(category);
             for (const [rawName, item] of Object.entries(items)) {
                 if (!item || typeof item !== 'object') continue;
                 const name = String(rawName).trim();
@@ -2381,12 +2411,19 @@ ${translate ? '- 本层译文同样要按上面的改动改写' : '- 本层要�
                 const existing = findEntryByKey(out, category, name, keys);
                 const role = String(item.定位 || '').trim();
                 if (!existing) {
-                    out[category][name] = { 关键词: uniq([name, ...keys]), 内容: content };
-                    if (role) out[category][name].定位 = role;
+                    const fresh = { 关键词: uniq([name, ...keys]), 内容: content };
+                    if (role) fresh.定位 = role;
+                    out[category][name] = fresh;
+                    ownEntries.add(fresh);
                     log.push({ type: 'add', category, name });
                     continue;
                 }
-                const e = out[category][existing];
+                let e = out[category][existing];
+                if (!ownEntries.has(e)) {
+                    e = { ...e };
+                    out[category][existing] = e;
+                    ownEntries.add(e);
+                }
                 e.关键词 = uniq([...(e.关键词 || []), name, ...keys]);
                 if (role) e.定位 = role;
                 // 旧内容发给过 AI，按理回的是改好的完整版，整条替换；
@@ -2774,17 +2811,66 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
     const nameKey = (v) => String(v ?? '').replace(/\s+/g, '').toLowerCase();
     const nameParts = (v) => String(v ?? '').split(NAME_PARTS).map((x) => x.trim()).filter(Boolean);
 
-    /** 按第一列找行：主名相同优先，其次外号恰好对上一行；找不到返回 -1 */
-    function findRowByKey(rows, key) {
-        const k = nameKey(nameParts(key)[0]);
+    /**
+     * 主角在表格里的几种写法算同一个人：原名、{{user}}、<user>、替换成的名字、酒馆用户名。
+     * AI 这一层写「{{user}}」、下一层写原名是常事，不认成同一个人的话主角会变成两行，各记一半。
+     * 返回的函数把 nameKey 处理过的名字换成比对用的写法。
+     */
+    const USER_MACRO = /^(?:\{\{user\}\}|<user>)$/;
+    function heroNameCanon(forms) {
+        const set = new Set((forms || []).map(nameKey).filter(Boolean));
+        return (k) => (k && (set.has(k) || USER_MACRO.test(k)) ? '\u0000主角' : k);
+    }
+    const sameAsIs = (k) => k;
+
+    /** 按第一列找行：主名相同优先，其次外号恰好对上一行；找不到返回 -1。canon：见 heroNameCanon */
+    function findRowByKey(rows, key, canon = sameAsIs) {
+        const k = canon(nameKey(nameParts(key)[0]));
         if (!k) return -1;
-        const i = rows.findIndex((r) => nameKey(nameParts(r[0])[0]) === k);
+        const i = rows.findIndex((r) => canon(nameKey(nameParts(r[0])[0])) === k);
         if (i >= 0) return i;
         const hits = [];
         rows.forEach((r, ri) => {
-            if (nameParts(r[0]).slice(1).some((a) => nameKey(a) === k)) hits.push(ri);
+            if (nameParts(r[0]).slice(1).some((a) => canon(nameKey(a)) === k)) hits.push(ri);
         });
         return hits.length === 1 ? hits[0] : -1;
+    }
+
+    /** 第一列是 key 的所有行（多行表里同一个人的那几行）。只靠外号对上时，带上那个人的全部行 */
+    function rowsByKey(rows, key, canon = sameAsIs) {
+        const pick = (k) => rows.reduce((out, r, ri) => (canon(nameKey(nameParts(r[0])[0])) === k ? out.concat(ri) : out), []);
+        const k = canon(nameKey(nameParts(key)[0]));
+        if (!k) return [];
+        const main = pick(k);
+        if (main.length) return main;
+        const i = findRowByKey(rows, key, canon);
+        return i >= 0 ? pick(canon(nameKey(nameParts(rows[i][0])[0]))) : [];
+    }
+
+    /** 列名看着像「名字」的列（角色名、物品名、Name）：这一列的值可以用来认是哪一行 */
+    const NAME_COLUMN = /名|name/i;
+
+    /**
+     * 「多行表」设置里有没有这张表：每行写「表名」或「表名：列名」。
+     * 返回用来区分各行的列号（没写列名时取第一个带「名」字的列，再没有就取第二列）；不是多行表返回 -1。
+     */
+    function multiRowIdCol(tb, roles) {
+        for (const line of (roles && roles.multiRow) || []) {
+            const s = String(line || '').trim();
+            let col = '';
+            if (s !== tb.name) {
+                const m = s.match(/^(.+?)\s*[：:]\s*([^：:]+)$/);
+                if (!m || m[1].trim() !== tb.name) continue;
+                col = m[2].trim();
+            }
+            const others = (fn) => tb.columns.findIndex((c, k) => k > 0 && c && fn(String(c)));
+            let ci = col ? others((c) => c === col) : -1;
+            if (ci < 0 && col) ci = others((c) => c.includes(col) || col.includes(c));
+            if (ci < 0) ci = others((c) => NAME_COLUMN.test(c));
+            if (ci < 0 && tb.columns.length > 1) ci = 1;
+            return ci;
+        }
+        return -1;
     }
 
     function tablesForPrompt(state, text, settings) {
@@ -2795,6 +2881,8 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
         // 行的主键（比如「佐仓花恋」）在原文里可能是别的写法：翻译时原文是外文，平时也有称呼、外号。
         // 用术语表的原文写法、同名世界书条目的关键词、主角的称呼一起去找，免得本层明明出场却没带上这一行，AI 又插一行重复的
         const memo = new Map();
+        const hero = protagonistOf(settings, state);
+        const isHero = heroNameCanon([hero, aliasTargetOf(settings), settings.personaName]);
         const namesFor = (key) => {
             if (memo.has(key)) return memo.get(key);
             const out = nameParts(key);
@@ -2806,7 +2894,8 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                     if (n === main || ks.includes(main)) out.push(n, ...ks);
                 }
             }
-            if (main === protagonistOf(settings, state)) out.push(...(state.aliases || []));
+            // 主角那一行可能写成 {{user}}、<user> 或用户名：原文里不会有这些字，按原名和称呼去找
+            if (isHero(nameKey(main)) !== nameKey(main)) out.push(hero, ...(state.aliases || []));
             const res = uniq(out.map((x) => String(x || '').trim()).filter((x) => x.length >= 2));
             memo.set(key, res);
             return res;
@@ -2879,6 +2968,9 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
         const log = [];
         if (!t) return { actions, log };
         const byName = new Map(t.template.tables.map((tb) => [tb.name, tb]));
+        // 主角的几种写法（opts.heroNames 加上 {{user}}、<user>）找行时算同一个人
+        const canon = heroNameCanon(opts.heroNames);
+        const rowName = (v) => canon(nameKey(v));
         const updated = new Map(); // tableIndex -> Map(rowIndex -> action)
         const inserted = new Map(); // tableIndex -> Map(key -> action)
         const deleted = new Set();
@@ -2888,6 +2980,56 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             return t.template.tables.find((tb) => tb.name.includes(name) || name.includes(tb.name)) || t.template.tables.find((tb) => placeholderNameMatch(tb.name, name)) || null;
         };
 
+        // 普通表分三种：
+        // · 多行表（设置里列出来的，比如重要物品表格）：同一个人可以有几行，再靠 idCol 那一列（物品名）认是哪一行
+        // · 第一列是名字的表（列名带「名」或 name，比如角色名）：一个名字只有一行
+        // · 其余的（比如任务表，第一列是「角色」）：按老规矩走，明说「插入」就新增一行
+        const filled = (d) => Object.fromEntries(Object.entries(d).filter(([, v]) => v !== ''));
+        /** b 里写了的格子和 a 比：same 相同的格数，clash 两边都有内容却不一样的格数（第一列不算） */
+        const compare = (a, b) => {
+            const m = { same: 0, clash: 0 };
+            for (const [c, v] of Object.entries(b)) {
+                if (Number(c) === 0 || v === '' || a[c] === undefined || a[c] === '') continue;
+                if (nameKey(a[c]) === nameKey(v)) m.same++;
+                else m.clash++;
+            }
+            return m;
+        };
+        /** 这条操作说的是哪一行。row：行号，没有是 -1；sure：认得准是同一行；many：同一个人有几行却没说是哪一行 */
+        const locate = (rows, key, data, idCol, strict) => {
+            if (idCol > 0) {
+                const idv = nameKey(data[idCol]);
+                let cands = key ? rowsByKey(rows, key, canon) : [];
+                // 主键没对上人，就按数据里写的第一列再找一次（有的 AI 把主键写成物品名）
+                if (!cands.length && data[0] && data[0] !== key) cands = rowsByKey(rows, data[0], canon);
+                if (idv) {
+                    const same = cands.filter((ri) => nameKey(rows[ri][idCol]) === idv);
+                    // 名字要一样才算同一件（不看空格和大小写）。不按「包含」猜：「法宝1」和「法宝10」、「灵石」和「上品灵石」是两样东西，
+                    // 猜错会把另一件覆盖掉；提示词里也是这么告诉 AI 的
+                    if (same.length) return { row: same[0], sure: true };
+                }
+                // 主键对不上任何人，写的其实是物品名（数据里没写物品名，或者写的和主键一样）：全表只有一行叫这个名字就是它。
+                // 主键是个还没有物品的人时不走这里，免得把别人同名的物品改了
+                if (!cands.length && key && (!idv || idv === nameKey(key))) {
+                    const k = nameKey(key);
+                    const byId = rows.reduce((out, r, ri) => (nameKey(r[idCol]) === k ? out.concat(ri) : out), []);
+                    if (byId.length === 1) return { row: byId[0], sure: true };
+                }
+                if (idv) return { row: -1 };
+                return cands.length === 1 ? { row: cands[0] } : { row: -1, many: cands.length };
+            }
+            if (!key) return { row: -1 };
+            if (strict) return { row: findRowByKey(rows, key, canon), sure: true };
+            // 同一个人有几行时，挑和这次写的内容对得上最多的那一行（一样多就挑冲突少的），都对不上就是第一行
+            let best = null;
+            for (const ri of rowsByKey(rows, key, canon)) {
+                const m = compare(rows[ri], data);
+                if (!best || m.same > best.same || (m.same && m.same === best.same && m.clash < best.clash)) best = { row: ri, ...m };
+            }
+            return best ? { row: best.row, sure: best.same > 0 && !best.clash } : { row: -1 };
+        };
+
+        const work = [];
         for (const [tname, list] of Object.entries(ops || {})) {
             const tb = findTable(tname);
             if (!tb) {
@@ -2901,90 +3043,130 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const rows = t.rows[tb.index];
             const single = roles.singleRow.includes(tb.name);
             const appendOnly = roles.appendOnly.includes(tb.name);
+            const idCol = single || appendOnly ? -1 : multiRowIdCol(tb, roles);
+            const strict = idCol < 0 && NAME_COLUMN.test(String(tb.columns[0] || ''));
             for (const op of Array.isArray(list) ? list : [list]) {
                 if (!op || typeof op !== 'object') continue;
                 const kind = normalizeOpName(op.操作 || op.op || op.action);
                 const data = dataToCols(tb, op.数据 || op.data || {});
                 const key = cleanCell(op.主键 ?? op.key ?? data[0] ?? '');
                 if (kind !== 'delete' && !Object.keys(data).length) continue;
-
-                if (single) {
-                    if (rows.length) {
-                        const prev = updated.get(tb.index)?.get(0);
-                        if (prev) Object.assign(prev.data, data);
-                        else {
-                            const a = { type: 'update', tableIndex: tb.index, rowIndex: 0, data: { ...data } };
-                            actions.push(a);
-                            if (!updated.has(tb.index)) updated.set(tb.index, new Map());
-                            updated.get(tb.index).set(0, a);
-                        }
-                        for (let r = rows.length - 1; r >= 1; r--) {
-                            const k = `${tb.index}:${r}`;
-                            if (!deleted.has(k)) {
-                                deleted.add(k);
-                                actions.push({ type: 'delete', tableIndex: tb.index, rowIndex: r });
-                            }
-                        }
-                    } else {
-                        const prev = inserted.get(tb.index)?.get('__single__');
-                        if (prev) Object.assign(prev.data, data);
-                        else {
-                            const a = { type: 'insert', tableIndex: tb.index, data: { ...data } };
-                            actions.push(a);
-                            if (!inserted.has(tb.index)) inserted.set(tb.index, new Map());
-                            inserted.get(tb.index).set('__single__', a);
-                        }
-                    }
-                    continue;
-                }
-
-                if (appendOnly) {
-                    if (kind !== 'insert' && kind !== 'upsert') {
-                        log.push(`「${tb.name}」只能插入，已忽略${kind === 'delete' ? '删除' : '更新'}`);
-                        continue;
-                    }
-                    actions.push({ type: 'insert', tableIndex: tb.index, data });
-                    continue;
-                }
-
-                const rowIdx = key ? findRowByKey(rows, key) : -1;
-                if (kind === 'delete') {
-                    if (rowIdx < 0) {
-                        log.push(`「${tb.name}」找不到要删除的「${key}」`);
-                        continue;
-                    }
-                    const k = `${tb.index}:${rowIdx}`;
-                    if (!deleted.has(k)) {
-                        deleted.add(k);
-                        actions.push({ type: 'delete', tableIndex: tb.index, rowIndex: rowIdx });
-                    }
-                    continue;
-                }
-                if (rowIdx >= 0 && kind === 'upsert') {
-                    const prev = updated.get(tb.index)?.get(rowIdx);
-                    if (prev) Object.assign(prev.data, data);
-                    else {
-                        // 带上这一行的名字：v2 插件按名字核对行号，对不上时改去找名字对的那一行，不会写到别人身上
-                        const a = { type: 'update', tableIndex: tb.index, rowIndex: rowIdx, data: { ...data } };
-                        if (a.data[0] === undefined && rows[rowIdx][0]) a.data[0] = rows[rowIdx][0];
-                        actions.push(a);
-                        if (!updated.has(tb.index)) updated.set(tb.index, new Map());
-                        updated.get(tb.index).set(rowIdx, a);
-                    }
-                    continue;
-                }
-                if (key && data[0] === undefined) data[0] = key;
-                const ik = key || `__${actions.length}`;
-                const prev = inserted.get(tb.index)?.get(ik);
-                if (prev) Object.assign(prev.data, data);
-                else {
-                    const a = { type: 'insert', tableIndex: tb.index, data };
-                    actions.push(a);
-                    if (!inserted.has(tb.index)) inserted.set(tb.index, new Map());
-                    inserted.get(tb.index).set(ik, a);
-                }
+                const hit = single || appendOnly ? null : locate(rows, key, data, idCol, strict);
+                work.push({ tb, rows, single, appendOnly, idCol, strict, kind, data, key, hit });
             }
         }
+        // 本层要删的行先记下：AI 写「删掉旧的、再插入新的」时，插入不能并到马上要删的那一行上
+        const dying = new Set(work.filter((w) => w.kind === 'delete' && w.hit && w.hit.row >= 0).map((w) => `${w.tb.index}:${w.hit.row}`));
+        const pending = new Map(); // tableIndex -> Map(同一行的标记 -> 本层新插入的行)
+        const asUpdate = new Map(); // 表名 -> 写了「插入」却已经有的那几行（每张表最后只提一句）
+
+        for (const { tb, rows, single, appendOnly, idCol, strict, kind, data, key, hit } of work) {
+            if (single) {
+                if (rows.length) {
+                    // 留空的格子不动已有内容（和下面普通表一样）：原文没提日期时 AI 把日期留空，不该把之前记下的日期冲掉
+                    const fill = filled(data);
+                    const prev = updated.get(tb.index)?.get(0);
+                    if (prev) Object.assign(prev.data, fill);
+                    else if (Object.keys(fill).length) {
+                        const a = { type: 'update', tableIndex: tb.index, rowIndex: 0, data: fill };
+                        actions.push(a);
+                        if (!updated.has(tb.index)) updated.set(tb.index, new Map());
+                        updated.get(tb.index).set(0, a);
+                    }
+                    for (let r = rows.length - 1; r >= 1; r--) {
+                        const k = `${tb.index}:${r}`;
+                        if (!deleted.has(k)) {
+                            deleted.add(k);
+                            actions.push({ type: 'delete', tableIndex: tb.index, rowIndex: r });
+                        }
+                    }
+                } else {
+                    const prev = inserted.get(tb.index)?.get('__single__');
+                    if (prev) Object.assign(prev.data, data);
+                    else {
+                        const a = { type: 'insert', tableIndex: tb.index, data: { ...data } };
+                        actions.push(a);
+                        if (!inserted.has(tb.index)) inserted.set(tb.index, new Map());
+                        inserted.get(tb.index).set('__single__', a);
+                    }
+                }
+                continue;
+            }
+
+            if (appendOnly) {
+                if (kind !== 'insert' && kind !== 'upsert') {
+                    log.push(`「${tb.name}」只能插入，已忽略${kind === 'delete' ? '删除' : '更新'}`);
+                    continue;
+                }
+                actions.push({ type: 'insert', tableIndex: tb.index, data });
+                continue;
+            }
+
+            const idName = idCol > 0 ? tb.columns[idCol] : '';
+            const what = idCol > 0 && data[idCol] ? `${key} / ${data[idCol]}` : key;
+            let rowIdx = hit.row;
+            if (kind === 'delete') {
+                if (rowIdx < 0) {
+                    log.push(hit.many > 1 ? `「${tb.name}」里「${key}」有 ${hit.many} 行，没写「${idName}」，不知道删哪一行，已跳过` : `「${tb.name}」找不到要删除的「${what}」`);
+                    continue;
+                }
+                const k = `${tb.index}:${rowIdx}`;
+                if (!deleted.has(k)) {
+                    deleted.add(k);
+                    actions.push({ type: 'delete', tableIndex: tb.index, rowIndex: rowIdx });
+                }
+                continue;
+            }
+            if (kind === 'insert' && rowIdx >= 0) {
+                // 明说「插入」却已经有这一行：认得准是同一行就当成更新，免得插出重复的；
+                // 认不准、或者这一行本层正要删掉（删旧插新），照旧新增一行
+                if (!hit.sure || dying.has(`${tb.index}:${rowIdx}`)) rowIdx = -1;
+                else {
+                    const label = idCol > 0 ? `${rows[rowIdx][0]} / ${rows[rowIdx][idCol]}` : rows[rowIdx][0];
+                    if (!asUpdate.has(tb.name)) asUpdate.set(tb.name, []);
+                    if (!asUpdate.get(tb.name).includes(label)) asUpdate.get(tb.name).push(label);
+                }
+            }
+            if (rowIdx >= 0) {
+                // 留空的格子不动已有内容：提示词要 AI「原文没写的列留空」，照着写出来的空格子不能把以前填好的冲掉
+                const fill = filled(data);
+                // 第一列写的还是这一行的名字或外号：原来那一格不动（「主名|外号」不会被写成光一个名字）
+                if (fill[0] !== undefined && nameParts(fill[0]).length === 1 && nameParts(rows[rowIdx][0]).some((n) => rowName(n) === rowName(fill[0]))) delete fill[0];
+                // 多行表：物品名本来就一样，那一格不用再写（原来的写法留着）
+                if (idCol > 0 && fill[idCol] !== undefined && nameKey(rows[rowIdx][idCol]) === nameKey(fill[idCol])) delete fill[idCol];
+                const prev = updated.get(tb.index)?.get(rowIdx);
+                if (prev) Object.assign(prev.data, fill);
+                else if (Object.keys(fill).length) {
+                    // 带上这一行的名字：v2 插件按名字核对行号，对不上时改去找名字对的那一行，不会写到别人身上
+                    const a = { type: 'update', tableIndex: tb.index, rowIndex: rowIdx, data: fill };
+                    if (a.data[0] === undefined && rows[rowIdx][0]) a.data[0] = rows[rowIdx][0];
+                    actions.push(a);
+                    if (!updated.has(tb.index)) updated.set(tb.index, new Map());
+                    updated.get(tb.index).set(rowIdx, a);
+                }
+                continue;
+            }
+            if (kind !== 'insert' && hit.many > 1) {
+                log.push(`「${tb.name}」里「${key}」有 ${hit.many} 行，没写「${idName}」，不知道更新哪一行，已跳过`);
+                continue;
+            }
+            if (key && !data[0]) data[0] = key;
+            // 本层已经插入过同一行：并进去（留空的不覆盖）。同一行 = 名字相同；多行表还要「物品名」相同；
+            // 其余的表名字相同但内容对不上（同一个人的两个任务）算两行
+            const slot = pending.get(tb.index) || pending.set(tb.index, new Map()).get(tb.index);
+            const pk = key ? rowName(nameParts(key)[0]) + (idCol > 0 ? `\u0001${nameKey(data[idCol])}` : '') : `__${actions.length}`;
+            const same = slot.get(pk) || slot.set(pk, []).get(pk);
+            const prev = idCol > 0 || strict ? same[0] : same.find((a) => !compare(a.data, data).clash);
+            if (prev) {
+                for (const [c, v] of Object.entries(data)) if (v !== '' || prev.data[c] === undefined) prev.data[c] = v;
+            } else {
+                const a = { type: 'insert', tableIndex: tb.index, data };
+                actions.push(a);
+                same.push(a);
+            }
+        }
+
+        for (const [name, labels] of asUpdate) log.push(`「${name}」已经有${labels.map((l) => `「${l}」`).join('')}，这次的「插入」当成更新`);
 
         // 大总结：插入总结，删掉本层开始前的全部事件
         if (opts.bigSummary) {
@@ -3013,7 +3195,16 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
     /** 按插件的执行规则模拟一遍，得到本层之后的表格 */
     function simulateTableActions(state, actions) {
         const t = state.tables;
-        const rows = t.rows.map((r) => r.map((c) => c.slice()));
+        // 只拷贝动到的表和行，没动的和上一层共用同一份（每层整张拷贝，层数多了很占内存）；传进来的状态不会被改
+        const rows = t.rows.slice();
+        const own = new Set();
+        const tableOf = (ti) => {
+            if (!own.has(ti)) {
+                rows[ti] = rows[ti].slice();
+                own.add(ti);
+            }
+            return rows[ti];
+        };
         const width = (i) => t.template.tables[i].columns.length;
         const prio = { update: 0, insert: 1, delete: 2 };
         const sorted = actions
@@ -3022,16 +3213,18 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                 prio[a.type] === 2 && prio[b.type] === 2 ? b.rowIndex - a.rowIndex : prio[a.type] - prio[b.type] || a.k - b.k,
             );
         for (const a of sorted) {
-            const tr = rows[a.tableIndex];
-            if (!tr) continue;
-            if (a.type === 'update' && a.rowIndex < tr.length) {
-                for (const [c, v] of Object.entries(a.data || {})) if (Number(c) < width(a.tableIndex)) tr[a.rowIndex][Number(c)] = v;
+            if (!rows[a.tableIndex]) continue;
+            const len = rows[a.tableIndex].length;
+            if (a.type === 'update' && a.rowIndex < len) {
+                const row = rows[a.tableIndex][a.rowIndex].slice();
+                for (const [c, v] of Object.entries(a.data || {})) if (Number(c) < width(a.tableIndex)) row[Number(c)] = v;
+                tableOf(a.tableIndex)[a.rowIndex] = row;
             } else if (a.type === 'insert' || a.type === 'update') {
                 const row = new Array(width(a.tableIndex)).fill('');
                 for (const [c, v] of Object.entries(a.data || {})) if (Number(c) < row.length) row[Number(c)] = v;
-                tr.push(row);
-            } else if (a.type === 'delete' && a.rowIndex < tr.length) {
-                tr.splice(a.rowIndex, 1);
+                tableOf(a.tableIndex).push(row);
+            } else if (a.type === 'delete' && a.rowIndex < len) {
+                tableOf(a.tableIndex).splice(a.rowIndex, 1);
             }
         }
         return { template: t.template, rows };
@@ -3672,7 +3865,8 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                 aliases: st.aliases,
                 worldbook: st.worldbook,
                 tables: st.tables,
-                divergence: clone(st.divergence),
+                // 浅拷贝：notes、facts 下面都是换成新数组，不在原数组上改（前面几层的状态还共用着它们）
+                divergence: { ...st.divergence },
                 summaries: st.summaries.concat([{ layer: i, title: p.title, summary: p.summary }]),
                 glossary: layer.translate && settings.glossaryEnabled ? mergeGlossary(st.glossary, keptTerms(p.terms)) : st.glossary,
                 // 第一次认出来的就定下来，后面的层不再改
@@ -3691,7 +3885,12 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                     categories: cats,
                     replaceOnly: settings.wbUpdateMode !== 'auto',
                 }).worldbook;
-                for (const ed of E.wbEdits || []) if (ed.layer === i) applyWbEdit(next.worldbook, ed);
+                const edits = (E.wbEdits || []).filter((ed) => ed.layer === i);
+                if (edits.length) {
+                    // 手动修改是原地改的：合并出来的世界书和前面几层共用着没动的条目，先整本拷贝一份再改
+                    next.worldbook = clone(next.worldbook);
+                    for (const ed of edits) applyWbEdit(next.worldbook, ed);
+                }
             }
             let tableActions = [];
             let tableLog = [];
@@ -3699,6 +3898,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                 const plan = planTableActions(st, p.tableOps, {
                     roles: settings.tableRoles,
                     bigSummary: r.askedBigSummary ? p.bigSummary : '',
+                    heroNames: [protagonistOf(settings, next), aliasTargetOf(settings), settings.personaName],
                 });
                 tableActions = plan.actions;
                 tableLog = plan.log;
@@ -3712,7 +3912,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                 d.startLayer = i;
                 divergenceStart = true;
             }
-            if (useRewrite) d.notes.push({ layer: i, note: p.divergence.note || p.divergence.rule || '改写' });
+            if (useRewrite) d.notes = (d.notes || []).concat([{ layer: i, note: p.divergence.note || p.divergence.rule || '改写' }]);
             // 事实账本：只收真正改写了的层报的事实；作废的随时可以删。接回原文后账本照样留着
             d.facts = mergeFacts(d.facts || [], {
                 add: useRewrite ? p.divergence.facts || [] : [],
@@ -4878,7 +5078,9 @@ ${blocks}`;
                         const r = await regenJsonInner(k, E.results[k], extraPrompt, opts);
                         out.done.push(k);
                         if (onLayer) onLayer(k, { ok: true, result: r });
-                        const jsonWarn = (r.warnings || []).filter((w) => JSON_TAGS.some((t) => String(w).includes(t)));
+                        // 只看这次要的那几段：没要的段原来就坏着的提醒（现在会一直留着）不算这次没换成
+                        const asked = jsonPartTags(opts.part || 'all').filter((t) => JSON_TAGS.includes(t));
+                        const jsonWarn = (r.warnings || []).filter((w) => !/^回复里没有 /.test(String(w)) && asked.some((t) => String(w).includes(t)));
                         if (jsonWarn.length && opts.pauseOnWarn !== false) {
                             out.paused = { index: k, error: jsonWarn.join('；'), partial: true };
                             break;
@@ -4978,7 +5180,20 @@ ${blocks}`;
             }
             if (!tags.includes('世界书') && op.worldbook) parsed.worldbook = op.worldbook;
             if (!tags.includes('表格') && op.tableOps) parsed.tableOps = op.tableOps;
-            if (!JSON_TAGS.every((t) => tags.includes(t))) parsed.warnings = parsed.warnings.filter((w) => tags.some((t) => String(w).includes(t)));
+            // 提醒：这次要的几段用新解析出来的；没要的那几段原来的提醒照留
+            // （以前只留和这次有关的，世界书还坏着、只重出表格后「世界书格式坏了」就没了，这层看起来像好了）
+            const about = (w) => tags.some((t) => String(w).includes(t));
+            const kept = [];
+            for (const w of (old.warnings || []).map(String)) {
+                const m = /^回复里没有 (.+?)，/.exec(w);
+                if (m) {
+                    // 整段没写的：这次补上了的划掉，还缺的接着提醒
+                    const left = m[1].split('、').filter((x) => !got.includes(x.replace(/[<>]/g, '')));
+                    if (left.length) kept.push(w.replace(m[1], left.join('、')));
+                } else if (!JSON_TAGS.every((t) => tags.includes(t)) && !about(w)) kept.push(w);
+            }
+            if (!JSON_TAGS.every((t) => tags.includes(t))) parsed.warnings = parsed.warnings.filter(about);
+            parsed.warnings = uniq([...kept, ...parsed.warnings]);
             Object.assign(r, { raw, parsed, warnings: parsed.warnings, providedNames: uniq([...(old.providedNames || []), ...wbNames]) });
             try {
                 if (tags.includes('世界书')) await mergeUnseenEntries(i, st, parsed, r);
@@ -5560,10 +5775,23 @@ ${blocks}`;
             return (st.aliases || []).filter((a) => !isAmbiguousAlias(a, settings, st));
         }
 
-        /** 导出前的最后一步：主角称呼替换 + 用户的词语替换 */
-        function outText(s, st) {
+        /**
+         * 导出前的最后一步：主角称呼替换 + 用户的词语替换。
+         * 同一个状态、同样的设置下换法是固定的，记住上一次整理好的换法：表格、世界书逐格逐条换时不用每次重新整理
+         */
+        const outMemo = { fn: null };
+        function outConv(st) {
+            const key = [settings.aliasReplaceBy, settings.useUserMacro, settings.aliasMode, settings.aliasTarget, settings.personaName, settings.protagonistName, settings.aliasAmbiguous, settings.wordReplaceMode, settings.wordReplace, st.protagonist].join('\u0001');
+            if (outMemo.fn && outMemo.aliases === st.aliases && outMemo.worldbook === st.worldbook && outMemo.key === key) return outMemo.fn;
             const al = textAliases(st);
-            return applyWordReplace(applyAliases(s, al, aliasTargetOf(settings), al.length ? otherCharacterNames(st, al, protagonistOf(settings, st)) : []), textReplaceRules(settings));
+            const swap = aliasApplier(al, aliasTargetOf(settings), al.length ? otherCharacterNames(st, al, protagonistOf(settings, st)) : []);
+            const rules = textReplaceRules(settings);
+            const fn = (s) => applyWordReplace(swap(s), rules);
+            Object.assign(outMemo, { fn, aliases: st.aliases, worldbook: st.worldbook, key });
+            return fn;
+        }
+        function outText(s, st) {
+            return outConv(st)(s);
         }
 
         /** 楼层正文的段落：章节标题行换成 <bt> 格式 */
@@ -5648,9 +5876,10 @@ ${blocks}`;
         function exportTables() {
             const st = finalState();
             if (!st.tables) return [];
+            const conv = outConv(st);
             return st.tables.template.tables.map((tb, i) => ({
                 name: tb.name,
-                data: [tb.columns, ...st.tables.rows[i].map((r) => r.map((c) => outText(c, st)))],
+                data: [tb.columns, ...st.tables.rows[i].map((r) => r.map(conv))],
             }));
         }
 
@@ -6536,14 +6765,30 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         let sub = 0;
         const subM = /(?:^|[\s_\-—·(（[【])(上|中|下|前|后|後)(?:卷|册|冊|篇|部|集)?[)）\]】]?\s*$/.exec(s) || /(上|中|下|前|后|後)(?:卷|册|冊|篇|部)/.exec(s);
         if (subM) sub = { 上: 1, 前: 1, 中: 2, 下: 3, 后: 3, 後: 3 }[subM[1]];
+        // 「第二季 03」「第一部 第5卷」：季、部后面还跟着卷号时，季/部是大的一级（major），卷号在它后面找；
+        // 后面没有别的数字（「第二季.epub」）就还当卷号
+        let major = 0;
+        let unit = '';
+        let body = s;
+        const big = new RegExp(`第\\s*(\\d+|${VOL_CN})\\s*([季部])`).exec(s);
+        if (big) {
+            const rest = s.slice(big.index + big[0].length);
+            const n = volNum(big[1]);
+            if (Number.isFinite(n) && (/\d/.test(rest) || new RegExp(`第\\s*${VOL_CN}\\s*[卷册冊集本辑輯]|[卷册冊]\\s*${VOL_CN}`).test(rest))) {
+                major = n;
+                unit = big[2];
+                body = rest;
+            }
+        }
         let num = NaN;
         const pats = [
             new RegExp(`第\\s*(\\d+(?:\\.\\d+)?|${VOL_CN})\\s*[卷册冊部集本季辑輯]`),
-            /(?:vol(?:ume)?|v)\s*\.?\s*(\d+(?:\.\d+)?)/i,
+            // v、vol 前面不能紧挨着字母：「Lv999的村民 01」里的 v999 不是卷号
+            /(?:^|[^a-z])(?:vol(?:ume)?|v)\s*\.?\s*(\d+(?:\.\d+)?)/i,
             new RegExp(`[卷册冊]\\s*(\\d+(?:\\.\\d+)?|${VOL_CN})(?![\\d章节話话回])`),
         ];
         for (const p of pats) {
-            const m = p.exec(s);
+            const m = p.exec(body);
             if (m) {
                 num = volNum(m[1]);
                 if (Number.isFinite(num)) break;
@@ -6551,11 +6796,12 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         }
         if (!Number.isFinite(num)) {
             // 没写「第X卷」：取最后一个数字（书名里自带的数字在前面，卷号一般在最后）
-            const all = s.match(/\d+(?:\.\d+)?/g);
+            const all = body.match(/\d+(?:\.\d+)?/g);
             if (all) num = Number(all[all.length - 1]);
         }
-        const label = Number.isFinite(num) ? `第 ${num} 卷${sub ? `（${['', '上', '中', '下'][sub]}）` : ''}` : sub ? ['', '上', '中', '下'][sub] : '';
-        return { base, num, sub, label };
+        const subLabel = ['', '上', '中', '下'][sub];
+        const label = Number.isFinite(num) ? `${major ? `第 ${major} ${unit} ` : ''}第 ${num} 卷${sub ? `（${subLabel}）` : ''}` : subLabel;
+        return { base, num, sub, label, major };
     }
 
     const volCollator = typeof Intl !== 'undefined' && Intl.Collator ? new Intl.Collator('zh', { numeric: true, sensitivity: 'base' }) : null;
@@ -6573,6 +6819,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
                 const ha = Number.isFinite(a.info.num);
                 const hb = Number.isFinite(b.info.num);
                 if (ha !== hb) return ha ? -1 : 1;
+                if (ha && a.info.major !== b.info.major) return a.info.major - b.info.major;
                 if (ha && a.info.num !== b.info.num) return a.info.num - b.info.num;
                 if (a.info.sub !== b.info.sub) return a.info.sub - b.info.sub;
                 return naturalCompare(a.name, b.name) || a.i - b.i;
@@ -6582,20 +6829,22 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
 
     /** 卷号检查：重复的卷号、中间缺的卷号（最多列 1000 个） */
     function checkVolumes(names) {
-        const nums = names.map((n) => volumeInfo(n)).filter((v) => Number.isFinite(v.num) && Number.isInteger(v.num));
+        const infos = names.map((n) => volumeInfo(n));
         const seen = new Map();
-        for (const v of names.map((n) => volumeInfo(n))) {
+        for (const v of infos) {
             if (!Number.isFinite(v.num)) continue;
-            const k = `${v.num}|${v.sub}`;
+            const k = `${v.num}|${v.sub}|${v.major}`;
             seen.set(k, (seen.get(k) || 0) + 1);
         }
         const dup = [...seen.entries()].filter(([, c]) => c > 1).map(([k]) => Number(k.split('|')[0]));
-        const ints = [...new Set(nums.map((v) => v.num))].sort((a, b) => a - b);
-        const missing = [];
-        if (ints.length >= 2) {
-            for (let n = ints[0] + 1; n < ints[ints.length - 1] && missing.length < 1000; n++) if (!ints.includes(n)) missing.push(n);
+        // 缺卷按季 / 部各自查：第一季 1 到 12、第二季 1 到 12 放在一起不算缺
+        const missing = new Set();
+        for (const major of new Set(infos.map((v) => v.major))) {
+            const ints = [...new Set(infos.filter((v) => v.major === major && Number.isInteger(v.num)).map((v) => v.num))].sort((a, b) => a - b);
+            if (ints.length < 2) continue;
+            for (let n = ints[0] + 1; n < ints[ints.length - 1] && missing.size < 1000; n++) if (!ints.includes(n)) missing.add(n);
         }
-        return { duplicates: [...new Set(dup)], missing, unknown: names.filter((n) => !Number.isFinite(volumeInfo(n).num)).length };
+        return { duplicates: [...new Set(dup)], missing: [...missing].sort((a, b) => a - b), unknown: infos.filter((v) => !Number.isFinite(v.num)).length };
     }
 
     /** 几卷合成一本时的书名：去掉卷号后出现最多的那个名字（「29.epub」这种光秃秃的不算） */
@@ -6605,7 +6854,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
             const t = volumeInfo(n)
                 .base.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
                 .replace(new RegExp(`第\\s*(\\d+(?:\\.\\d+)?|${VOL_CN})\\s*[卷册冊部集本季辑輯]`, 'g'), '')
-                .replace(/(?:vol(?:ume)?|v)\s*\.?\s*\d+(?:\.\d+)?/gi, '')
+                .replace(/(^|[^a-z])(?:vol(?:ume)?|v)\s*\.?\s*\d+(?:\.\d+)?/gi, '$1')
                 .replace(/\s*[(（]\d{1,2}[)）]\s*$/, '')
                 .replace(/[(（[【]?(?:上|中|下)(?:卷|册|篇)?[)）\]】]?\s*$/, '')
                 .replace(/\d+(?:\.\d+)?\s*$/, '')
@@ -6752,6 +7001,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         parseTableTemplate,
         createTableState,
         planTableActions,
+        multiRowIdCol,
         simulateTableActions,
         renderTableEdit,
         buildFloorText,

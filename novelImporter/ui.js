@@ -1029,6 +1029,7 @@
             { key: 'writeTableEdit', label: '楼层里写入 <tableEdit>（导入酒馆后重建表格要用）', type: 'check' },
             { key: 'tableRoles.singleRow', label: '只保留一行的表（每行一个表名）', type: 'lines' },
             { key: 'tableRoles.appendOnly', label: '只能插入的表（每行一个表名）', type: 'lines' },
+            { key: 'tableRoles.multiRow', label: '同一个人可以占多行的表（每行「表名：用来区分各行的列名」）', type: 'lines', hint: '比如「重要物品表格：物品名」：同一个拥有人的几件物品各占一行，按物品名认是哪一件。没列在这里的表，第一列列名带「名」字的（角色名）一个名字只留一行' },
             { key: 'tableRoles.eventTable', label: '事件表', type: 'text' },
             { key: 'tableRoles.eventsPerLayer', label: '每层事件条数', type: 'text', hint: '例如 3到5' },
             { key: 'tableRoles.summaryTable', label: '大总结表', type: 'text' },
@@ -1074,7 +1075,7 @@
          maxPatchChars outputFormat jsonReminder extraRules prevTailChars carryTags recapLayers
          aliasBlacklist aliasReplaceBy aliasAmbiguous customTags floorTagsBefore floorTags
          worldbookContextChars wbUpdateMode floorSummaryTemplate plotPosition plotDepth plotOrder plotAutoIncrement
-         tableMessageTemplate tableRoles.singleRow tableRoles.appendOnly tableRoles.eventTable tableRoles.summaryTable tablePrompt tableContextRows tableContextAll
+         tableMessageTemplate tableRoles.singleRow tableRoles.appendOnly tableRoles.multiRow tableRoles.eventTable tableRoles.summaryTable tablePrompt tableContextRows tableContextAll
          extraBody apiTimeout retries netRetries layerDelayMin layerDelayMax`.split(/\s+/),
     );
     /** 选项少的下拉框做成一排按钮，一眼看到有哪几种 */
@@ -8738,8 +8739,12 @@ onmessage = async (e) => {
         tbvUi.cur = Math.min(Math.max(0, Number(idx) || 0), tbvUi.tables.length - 1);
         tbvUi.shown = TBV_PAGE;
         tbvUi.open = new Set();
+        // 每次打开都从头看：上次搜的词不留着（窗口重新打开后搜索框是空的，留着词会莫名其妙少行）
+        tbvUi.q = '';
+        if ($('nim-tbv-q')) $('nim-tbv-q').value = '';
         $('nim-tbv').hidden = false;
         renderTableView();
+        $('nim-tbv-rows').scrollTop = 0;
     }
 
     function hideTableView() {
@@ -8770,6 +8775,8 @@ onmessage = async (e) => {
             .join('');
         $('nim-tbv-mode').textContent = tbvUi.mode === 'card' ? '表格样式' : '卡片样式';
         $('nim-tbv-all').textContent = tbvUi.all ? '长内容折叠' : '全部展开';
+        // 表多的时候表名排成一行能左右滑：选中的那张滑到看得见的地方
+        $('nim-tbv-tabs').querySelector('.nim-chip.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         renderTableViewRows();
     }
 
@@ -8803,7 +8810,7 @@ onmessage = async (e) => {
                 return `<div class="nim-tbv-cell"><span class="nim-tbv-k">${esc(c)}</span><span class="nim-tbv-v">${esc(v.slice(0, 120))}${v.length > 120 ? '…' : ''}</span>${n}</div>`;
             })
             .join('');
-        return `<div class="nim-tbv-card ${open ? 'is-open' : ''}" data-tbv-row="${k}"><div class="nim-tbv-title"><span class="nim-muted">#${k}</span><span class="nim-tbv-v">${open ? esc(r[0] ?? '') : tbvCut(r[0], 40)}</span><span class="nim-tbv-chev">${open ? '收起' : '展开'}</span></div>${cells}</div>`;
+        return `<div class="nim-tbv-card ${open ? 'is-open' : ''}" data-tbv-row="${k}"><div class="nim-tbv-title"><span class="nim-muted nim-tbv-i">#${k}</span><span class="nim-tbv-v">${open ? esc(r[0] ?? '') : tbvCut(r[0], 40)}</span><span class="nim-tbv-chev">${open ? '收起' : '展开'}</span></div>${cells}</div>`;
     }
 
     function onTableViewClick(ev) {
@@ -9807,6 +9814,7 @@ select.nim-input{appearance:auto;}
 .nim-tbv-card.is-open{outline:1px solid var(--line2);}
 .nim-tbv-title{display:flex;gap:6px;align-items:baseline;font-weight:600;margin-bottom:2px;min-width:0;}
 .nim-tbv-title .nim-tbv-v{min-width:0;}
+.nim-tbv-i{flex:none;white-space:nowrap;}
 .nim-tbv-chev{margin-left:auto;font-weight:400;font-size:11px;color:var(--muted);flex:none;}
 .nim-tbv-cell{line-height:1.5;display:flex;align-items:baseline;min-width:0;}
 .nim-tbv-cell .nim-tbv-v{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}

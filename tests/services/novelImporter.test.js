@@ -3184,3 +3184,375 @@ describe('多卷小说：认卷号、排序、合并', () => {
         expect(r.images.map((im) => im.id)).toEqual([1, 2, 3]);
     });
 });
+
+describe('1.8.6 检查出来的问题：记忆表格', () => {
+    // 和用户的模板同样的几种表：角色名开头的、拥有人 + 物品名的、角色 + 任务的
+    const T2 = C.parseTableTemplate({
+        tableStructure: [
+            { tableName: '时空表格', enable: true, columns: ['日期', '时间', '地点（当前描写）', '此地角色'] },
+            { tableName: '角色特征表格', enable: true, columns: ['角色名', '身体特征', '性格', '职业'] },
+            { tableName: '任务、命令或者约定表格', enable: true, columns: ['角色', '任务', '地点', '持续时间'] },
+            { tableName: '事件历史', enable: true, columns: ['事件', '日期', '地点', '情绪'] },
+            { tableName: '重要物品表格', enable: true, columns: ['拥有人', '物品描述', '物品名', '重要原因'] },
+            { tableName: '大总结', enable: true, columns: ['内容'] },
+        ],
+    });
+    const CHAR = 1;
+    const TASK = 2;
+    const ITEM = 4;
+    const fresh = (rows = {}) => {
+        const st = { tables: C.createTableState(T2) };
+        for (const [i, list] of Object.entries(rows)) st.tables.rows[i] = list.map((r) => r.slice());
+        return st;
+    };
+    /** 走一层：换算成指令再模拟执行，返回 { plan, st, rows } */
+    const step = (st, ops, opts) => {
+        const plan = C.planTableActions(st, ops, opts);
+        const next = { tables: C.simulateTableActions(st, plan.actions) };
+        return { plan, st: next, rows: next.tables.rows };
+    };
+
+    it('同一个人的几件物品各占一行，不会互相覆盖', () => {
+        // 同一层插入两件
+        let s = step(fresh(), {
+            重要物品表格: [
+                { 操作: '插入', 数据: { 拥有人: '林凡', 物品名: '青锋剑', 物品描述: '青色长剑', 重要原因: '师父所赠' } },
+                { 操作: '插入', 数据: { 拥有人: '林凡', 物品名: '玉佩', 物品描述: '温润的玉佩', 重要原因: '母亲遗物' } },
+            ],
+        });
+        expect(s.rows[ITEM].map((r) => r[2])).toEqual(['青锋剑', '玉佩']);
+        // 后面的层写「更新」但物品名是新的：新增一行，原来的两件不动
+        s = step(s.st, { 重要物品表格: [{ 操作: '更新', 主键: '林凡', 数据: { 物品名: '储物戒', 物品描述: '能装东西的戒指' } }] });
+        expect(s.rows[ITEM]).toEqual([
+            ['林凡', '青色长剑', '青锋剑', '师父所赠'],
+            ['林凡', '温润的玉佩', '玉佩', '母亲遗物'],
+            ['林凡', '能装东西的戒指', '储物戒', ''],
+        ]);
+        // 按物品名更新：只改那一件，不会改成四不像
+        s = step(s.st, { 重要物品表格: [{ 操作: '更新', 主键: '林凡', 数据: { 物品名: '玉佩', 重要原因: '已经碎了' } }] });
+        expect(s.plan.actions).toEqual([{ type: 'update', tableIndex: ITEM, rowIndex: 1, data: { 0: '林凡', 3: '已经碎了' } }]);
+        expect(s.rows[ITEM][1]).toEqual(['林凡', '温润的玉佩', '玉佩', '已经碎了']);
+        expect(s.rows[ITEM][0][3]).toBe('师父所赠');
+        // 明说「插入」一件已经有的：当成更新，不重复
+        s = step(s.st, { 重要物品表格: [{ 操作: '插入', 数据: { 拥有人: '林凡', 物品名: '青锋剑', 重要原因: '斩过妖兽' } }] });
+        expect(s.rows[ITEM].length).toBe(3);
+        expect(s.rows[ITEM][0]).toEqual(['林凡', '青色长剑', '青锋剑', '斩过妖兽']);
+        expect(s.plan.log.join('；')).toContain('当成更新');
+    });
+
+    it('多行表：物品名一样才算同一件；没写物品名又有好几件时不乱改', () => {
+        const base = () => fresh({ [ITEM]: [['林凡', '妙玉宫的白玉令牌', '妙玉宫令牌', '进城用'], ['林凡', '神剑', '断念', ''], ['苏幼绾', '黑布罩着的鸟笼', '黑布鸟笼', '']] });
+        // 空格、大小写不一样不要紧
+        let s = step(base(), { 重要物品表格: [{ 操作: '更新', 主键: '林凡', 数据: { 物品名: ' 妙玉宫 令牌', 重要原因: '被收走了' } }] });
+        expect(s.rows[ITEM][0]).toEqual(['林凡', '妙玉宫的白玉令牌', '妙玉宫令牌', '被收走了']);
+        expect(s.rows[ITEM].length).toBe(3);
+        // 名字只是包含关系的不猜：「断念剑鞘」是另一件，不会把「断念」那行改掉
+        s = step(base(), { 重要物品表格: [{ 操作: '更新', 主键: '林凡', 数据: { 物品名: '断念剑鞘', 重要原因: '配套的' } }] });
+        expect(s.rows[ITEM].map((r) => r[2])).toEqual(['妙玉宫令牌', '断念', '黑布鸟笼', '断念剑鞘']);
+        expect(s.rows[ITEM][1]).toEqual(['林凡', '神剑', '断念', '']);
+        // 没写物品名，林凡有两件：跳过并说明，不改第一件
+        s = step(base(), { 重要物品表格: [{ 操作: '更新', 主键: '林凡', 数据: { 重要原因: '不知道说的哪件' } }] });
+        expect(s.plan.actions).toEqual([]);
+        expect(s.plan.log.join('；')).toContain('有 2 行');
+        // 只有一件的人不用写物品名
+        s = step(base(), { 重要物品表格: [{ 操作: '更新', 主键: '苏幼绾', 数据: { 重要原因: '里面装着幼绾' } }] });
+        expect(s.rows[ITEM][2][3]).toBe('里面装着幼绾');
+        // 删除：写了物品名删那一件；没写又有好几件就不删
+        s = step(base(), { 重要物品表格: [{ 操作: '删除', 主键: '林凡', 数据: { 物品名: '断念' } }] });
+        expect(s.rows[ITEM].map((r) => r[2])).toEqual(['妙玉宫令牌', '黑布鸟笼']);
+        s = step(base(), { 重要物品表格: [{ 操作: '删除', 主键: '林凡' }] });
+        expect(s.rows[ITEM].length).toBe(3);
+        expect(s.plan.log.join('；')).toContain('不知道删哪一行');
+        // 主键写成了物品名：也找得到
+        s = step(base(), { 重要物品表格: [{ 操作: '更新', 主键: '断念', 数据: { 重要原因: '斩了大魔' } }] });
+        expect(s.rows[ITEM][1]).toEqual(['林凡', '神剑', '断念', '斩了大魔']);
+        expect(s.rows[ITEM].length).toBe(3);
+    });
+
+    it('「多行表」设置：只写表名时自己找带「名」的列；清空就按普通表处理', () => {
+        const cols = (roles) => T2.tables.map((tb) => C.multiRowIdCol(tb, { ...C.DEFAULT_TABLE_ROLES, ...roles }));
+        expect(cols({})).toEqual([-1, -1, -1, -1, 2, -1]);
+        expect(cols({ multiRow: ['重要物品表格'] })[ITEM]).toBe(2);
+        expect(cols({ multiRow: ['重要物品表格: 物品描述'] })[ITEM]).toBe(1);
+        expect(cols({ multiRow: ['重要物品表格：没有这一列'] })[ITEM]).toBe(2);
+        expect(cols({ multiRow: ['任务、命令或者约定表格：任务', '重要物品表格：物品名'] })).toEqual([-1, -1, 1, -1, 2, -1]);
+        expect(cols({ multiRow: [] })).toEqual([-1, -1, -1, -1, -1, -1]);
+        // 任务表设成多行表后，同一个人换了任务内容就是新的一行
+        const roles = { multiRow: ['任务、命令或者约定表格：任务'] };
+        let s = step(fresh({ [TASK]: [['林凡', '替师姐找药', '药王谷', '一月']] }), { '任务、命令或者约定表格': [{ 操作: '更新', 主键: '林凡', 数据: { 任务: '三年后回宗门', 地点: '青云宗' } }] }, { roles });
+        expect(s.rows[TASK].map((r) => r[1])).toEqual(['替师姐找药', '三年后回宗门']);
+        // 提示词里把规则告诉 AI
+        const p = C.buildLayerPrompt({ index: 0, chars: 4, paras: [{ id: 1, text: '林凡下山' }], chapters: [], translate: false }, { tablesEnabled: true, worldbookEnabled: false }, { tables: C.createTableState(T2), aliases: [], worldbook: {} });
+        expect(p).toContain('同一个「拥有人」可以有多行，靠「物品名」区分');
+        expect(p).toContain('留空的列会保持原来的内容');
+    });
+
+    it('第一列是名字的表：对已有的角色写「插入」当成更新，不插出重复的行', () => {
+        let s = step(fresh({ [CHAR]: [['赵清雪', '', '清冷', '']] }), {
+            角色特征表格: [
+                { 操作: '插入', 数据: { 角色名: '赵清雪', 性格: '外冷内热', 职业: '剑修' } },
+                { 操作: '插入', 主键: '赵清雪', 数据: { 身体特征: '白衣' } },
+            ],
+        });
+        expect(s.rows[CHAR]).toEqual([['赵清雪', '白衣', '外冷内热', '剑修']]);
+        expect(s.plan.actions.map((a) => a.type)).toEqual(['update']);
+        // 同一张表只提一句
+        expect(s.plan.log).toEqual(['「角色特征表格」已经有「赵清雪」，这次的「插入」当成更新']);
+        // 同一层先删再插（换掉整行）：照旧是删旧的、插新的，不会把新内容并到要删的那行上
+        for (const ops of [
+            [{ 操作: '删除', 主键: '赵清雪' }, { 操作: '插入', 数据: { 角色名: '赵清雪', 性格: '重新写的' } }],
+            [{ 操作: '插入', 数据: { 角色名: '赵清雪', 性格: '重新写的' } }, { 操作: '删除', 主键: '赵清雪' }],
+        ]) {
+            s = step(fresh({ [CHAR]: [['赵清雪', '白衣', '清冷', '剑修']] }), { 角色特征表格: ops });
+            expect(s.rows[CHAR]).toEqual([['赵清雪', '', '重新写的', '']]);
+        }
+        // 同一层对还没有的角色写两条：并成一行，后一条留空的格子不冲掉前一条写的
+        s = step(fresh(), {
+            角色特征表格: [
+                { 操作: '插入', 数据: { 角色名: '苏青绮', 性格: '温柔', 职业: '医师' } },
+                { 操作: '更新或插入', 主键: '苏青绮', 数据: { 性格: '', 身体特征: '青衣' } },
+            ],
+        });
+        expect(s.rows[CHAR]).toEqual([['苏青绮', '青衣', '温柔', '医师']]);
+    });
+
+    it('更新时留空的格子不冲掉已有内容（提示词让 AI「原文没写的列留空」）', () => {
+        const st = fresh({ [CHAR]: [['赵清雪', '白衣/长发及腰', '清冷', '剑修']] });
+        let s = step(st, { 角色特征表格: [{ 操作: '更新', 主键: '赵清雪', 数据: { 角色名: '赵清雪', 身体特征: '', 性格: '外冷内热', 职业: '' } }] });
+        expect(s.plan.actions).toEqual([{ type: 'update', tableIndex: CHAR, rowIndex: 0, data: { 0: '赵清雪', 2: '外冷内热' } }]);
+        expect(s.rows[CHAR]).toEqual([['赵清雪', '白衣/长发及腰', '外冷内热', '剑修']]);
+        // 整条都是空的：什么都不做
+        s = step(st, { 角色特征表格: [{ 操作: '更新', 主键: '赵清雪', 数据: { 角色名: '赵清雪', 身体特征: '', 性格: '', 职业: '' } }] });
+        expect(s.plan.actions).toEqual([]);
+        // 要清掉就写「无」
+        s = step(st, { 角色特征表格: [{ 操作: '更新', 主键: '赵清雪', 数据: { 职业: '无' } }] });
+        expect(s.rows[CHAR][0][3]).toBe('无');
+        // 原来的状态没被动过
+        expect(st.tables.rows[CHAR]).toEqual([['赵清雪', '白衣/长发及腰', '清冷', '剑修']]);
+        // 只保留一行的表也一样：这层原文没提日期，之前记下的日期留着
+        s = step(fresh({ 0: [['入秋第三天', '清晨', '妙玉宫山门', '林凡/夏怜雪']] }), { 时空表格: [{ 操作: '更新', 数据: { 日期: '', 时间: '正午', '地点（当前描写）': '山道', 此地角色: '林凡' } }] });
+        expect(s.rows[0]).toEqual([['入秋第三天', '正午', '山道', '林凡']]);
+    });
+
+    it('名字格是「主名|外号」时，数据里只写主名或外号不会把外号弄丢', () => {
+        const st = fresh({ [CHAR]: [['裘月寒|圣女|月寒', '', '冷淡', '']] });
+        for (const name of ['裘月寒', '圣女']) {
+            const s = step(st, { 角色特征表格: [{ 操作: '更新', 主键: name, 数据: { 角色名: name, 职业: '魔门圣女' } }] });
+            expect(s.rows[CHAR]).toEqual([['裘月寒|圣女|月寒', '', '冷淡', '魔门圣女']]);
+        }
+        // 明确写了新的「主名|外号」才整格换
+        const s = step(st, { 角色特征表格: [{ 操作: '更新', 主键: '裘月寒', 数据: { 角色名: '裘月寒|圣女|老妖怪的徒弟' } }] });
+        expect(s.rows[CHAR][0][0]).toBe('裘月寒|圣女|老妖怪的徒弟');
+    });
+
+    it('任务表（第一列不是名字）：同一层内容对不上的两条算两行，重复插入一样的不会变两行', () => {
+        let s = step(fresh(), {
+            '任务、命令或者约定表格': [
+                { 操作: '更新或插入', 主键: '林凡', 数据: { 角色: '林凡', 任务: '三年后回宗门', 地点: '青云宗', 持续时间: '三年' } },
+                { 操作: '更新或插入', 主键: '林凡', 数据: { 角色: '林凡', 任务: '替师姐找药', 地点: '药王谷', 持续时间: '一月' } },
+                { 操作: '更新或插入', 主键: '赵清雪', 数据: { 任务: '守山门' } },
+                { 操作: '更新或插入', 主键: '赵清雪', 数据: { 持续时间: '七天' } },
+            ],
+        });
+        expect(s.rows[TASK]).toEqual([
+            ['林凡', '三年后回宗门', '青云宗', '三年'],
+            ['林凡', '替师姐找药', '药王谷', '一月'],
+            ['赵清雪', '守山门', '', '七天'],
+        ]);
+        // 后面的层又「插入」一条一模一样的：不重复；插入不一样的任务：新增一行（和以前一样）
+        s = step(s.st, {
+            '任务、命令或者约定表格': [
+                { 操作: '插入', 数据: { 角色: '林凡', 任务: '替师姐找药', 地点: '药王谷' } },
+                { 操作: '插入', 数据: { 角色: '赵清雪', 任务: '下山历练' } },
+            ],
+        });
+        expect(s.rows[TASK].map((r) => `${r[0]}:${r[1]}`)).toEqual(['林凡:三年后回宗门', '林凡:替师姐找药', '赵清雪:守山门', '赵清雪:下山历练']);
+        // 同一个人有两行时，更新写了哪条任务就改哪条（以前一律改第一行）；删除也一样
+        s = step(s.st, { '任务、命令或者约定表格': [{ 操作: '更新', 主键: '林凡', 数据: { 任务: '替师姐找药', 持续时间: '还剩十天' } }] });
+        expect(s.rows[TASK][0]).toEqual(['林凡', '三年后回宗门', '青云宗', '三年']);
+        expect(s.rows[TASK][1]).toEqual(['林凡', '替师姐找药', '药王谷', '还剩十天']);
+        s = step(s.st, { '任务、命令或者约定表格': [{ 操作: '删除', 主键: '林凡', 数据: { 任务: '替师姐找药' } }] });
+        expect(s.rows[TASK].map((r) => `${r[0]}:${r[1]}`)).toEqual(['林凡:三年后回宗门', '赵清雪:守山门', '赵清雪:下山历练']);
+        // 只有一行的人，更新照旧直接改那一行
+        s = step(s.st, { '任务、命令或者约定表格': [{ 操作: '更新', 主键: '林凡', 数据: { 任务: '提前回宗门', 持续时间: '一年' } }] });
+        expect(s.rows[TASK][0]).toEqual(['林凡', '提前回宗门', '青云宗', '一年']);
+    });
+
+    it('主角一层写成 {{user}}、一层写成原名，算同一行；带给 AI 的相关行也找得到', () => {
+        const hero = { heroNames: ['林凡', '{{user}}', 'fary'] };
+        let s = step(fresh(), { 角色特征表格: [{ 操作: '插入', 数据: { 角色名: '{{user}}', 性格: '散漫' } }], 重要物品表格: [{ 操作: '插入', 数据: { 拥有人: '{{user}}', 物品名: '断念' } }] }, hero);
+        s = step(s.st, { 角色特征表格: [{ 操作: '更新', 主键: '林凡', 数据: { 角色名: '林凡', 职业: '郎中' } }], 重要物品表格: [{ 操作: '更新', 主键: '林凡', 数据: { 物品名: '断念', 重要原因: '斩了大魔' } }] }, hero);
+        s = step(s.st, { 角色特征表格: [{ 操作: '插入', 主键: '<user>', 数据: { 身体特征: '少年' } }, { 操作: '更新', 主键: 'Fary', 数据: { 性格: '散漫毒舌' } }] }, hero);
+        expect(s.rows[CHAR]).toEqual([['{{user}}', '少年', '散漫毒舌', '郎中']]);
+        expect(s.rows[ITEM]).toEqual([['{{user}}', '', '断念', '斩了大魔']]);
+        // 别的角色不受影响
+        s = step(s.st, { 角色特征表格: [{ 操作: '更新', 主键: '赵清雪', 数据: { 性格: '清冷' } }] }, hero);
+        expect(s.rows[CHAR].map((r) => r[0])).toEqual(['{{user}}', '赵清雪']);
+        // 原文里只有原名，{{user}} 那一行也要带给 AI
+        const p = C.buildLayerPrompt({ index: 0, chars: 6, paras: [{ id: 1, text: '林凡进城给人看病。' }], chapters: [], translate: false }, { tablesEnabled: true, worldbookEnabled: false, protagonistName: '林凡' }, { tables: s.st.tables, aliases: ['林凡'], worldbook: {} });
+        expect(p).toContain('{{user}},少年,散漫毒舌,郎中');
+        expect(p).not.toContain('赵清雪,,清冷');
+    });
+
+    it('整本跑下来：前面几层的表格状态不会被后面的层改到', async () => {
+        const replies = [
+            reply({ tb: { 角色特征表格: [{ 操作: '插入', 数据: { 角色名: '赵清雪', 性格: '清冷' } }], 重要物品表格: [{ 操作: '插入', 数据: { 拥有人: '赵清雪', 物品名: '霜华剑' } }] } }),
+            reply({ tb: { 角色特征表格: [{ 操作: '插入', 数据: { 角色名: '赵清雪', 性格: '', 职业: '剑修' } }], 重要物品表格: [{ 操作: '更新', 主键: '赵清雪', 数据: { 物品名: '玉簪' } }] } }),
+        ];
+        const fill = (w) => `${w}。`.repeat(200);
+        const engine = C.createEngine({ settings: { layerChars: 500, protagonistName: '林凡', reviewMode: 'off', retries: 0, worldbookEnabled: false }, tableTemplate: T2, callModel: async () => replies.shift() });
+        engine.prepare(['第一章 一', fill('赵清雪练剑'), '第二章 二', fill('赵清雪下山')].join('\n'));
+        await engine.run();
+        const s1 = engine.replay(1);
+        const s2 = engine.replay(2);
+        expect(s1.tables.rows[CHAR]).toEqual([['赵清雪', '', '清冷', '']]);
+        expect(s2.tables.rows[CHAR]).toEqual([['赵清雪', '', '清冷', '剑修']]);
+        expect(s1.tables.rows[ITEM].map((r) => r[2])).toEqual(['霜华剑']);
+        expect(s2.tables.rows[ITEM].map((r) => r[2])).toEqual(['霜华剑', '玉簪']);
+        expect(engine.results[1].tableLog.join('；')).toContain('当成更新');
+        // 没动的行两层共用同一份，不再每层整张拷贝
+        expect(s2.tables.rows[ITEM][0]).toBe(s1.tables.rows[ITEM][0]);
+        expect(engine.renderFloors({})[1].tableEdit).toContain('updateRow(1, 0, {"0":"赵清雪", "3":"剑修"})');
+    });
+});
+
+describe('1.8.6 检查出来的问题：其他', () => {
+    const fill = (w) => `${w}。`.repeat(200);
+    const NOVEL = ['第一章 雨夜', '“你来了。”', '路长远推门而入。', fill('雨声'), '第二章 同行', '“走吧。”', '长安道人笑了笑。', fill('风声')].join('\n');
+
+    it('世界书和表格都坏了，只重新输出表格后，「世界书格式坏了」的提醒还在', async () => {
+        const bad = reply({}).replace(/<世界书>[\s\S]*?<\/世界书>/, '<世界书>{"角色": {"某人": {"内容": "没写完</世界书>').replace(/<表格>[\s\S]*?<\/表格>/, '<表格>{"角色特征表格": [{"操作": </表格>');
+        const engine = C.createEngine({
+            settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 0, aliasReplaceBy: 'text' },
+            tableTemplate: TEMPLATE,
+            callModel: async (_m, info) => {
+                if (info.purpose === 'json') return '<表格>{"角色特征表格": [{"操作": "插入", "数据": {"角色名": "长安道人", "性格": "爱笑"}}]}</表格>';
+                // 修格式的小请求也修不好
+                if (info.purpose) return '修不了';
+                return info.layer === 0 ? bad : reply({});
+            },
+        });
+        engine.prepare(NOVEL);
+        await engine.run();
+        expect(engine.results[0].status).toBe('done');
+        expect(engine.results[0].warnings.filter((w) => /格式坏了/.test(w)).length).toBe(2);
+        await engine.regenJson(0, '', { part: ['表格'] });
+        const w = engine.results[0].warnings;
+        expect(w.some((x) => x.startsWith('<世界书> 格式坏了'))).toBe(true);
+        expect(w.some((x) => x.startsWith('<表格> 格式坏了'))).toBe(false);
+        expect(engine.replay(1).tables.rows[1]).toEqual([['长安道人', '', '爱笑', '']]);
+        // 「只重出表格，往后改」不会因为这层世界书原来就坏着而停下来
+        const out = await engine.regenJsonRange(0, '', { part: ['表格'] });
+        expect(out.paused).toBe(null);
+        expect(out.done).toEqual([0, 1]);
+        expect(engine.results[0].warnings.some((x) => x.startsWith('<世界书> 格式坏了'))).toBe(true);
+    });
+
+    it('整段没写的（回复里没有 <世界书>、<表格>）只补上一段后，还缺的那段接着提醒', async () => {
+        const engine = C.createEngine({
+            settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 0, aliasReplaceBy: 'text' },
+            tableTemplate: TEMPLATE,
+            callModel: async (_m, info) => {
+                if (info.purpose === 'json') return '<表格>{}</表格>';
+                return info.layer === 0 ? reply({}).replace(/<世界书>[\s\S]*$/, '') : reply({});
+            },
+        });
+        engine.prepare(NOVEL);
+        await engine.run();
+        expect(engine.results[0].warnings.join('；')).toContain('回复里没有 <世界书>、<表格>，');
+        await engine.regenJson(0, '', { part: ['表格'] });
+        const w = engine.results[0].warnings.join('；');
+        expect(w).toContain('回复里没有 <世界书>，');
+        expect(w).not.toContain('<表格>');
+    });
+
+    it('卷号：书名里的「Lv999」不是卷号；「第二季 03」按季再按卷排', () => {
+        expect(C.volumeInfo('Lv999的村民 01.epub').num).toBe(1);
+        expect(C.volumeInfo('Lv999的村民 10.epub').label).toBe('第 10 卷');
+        expect(C.volumeBookName(['Lv999的村民 01.epub', 'Lv999的村民 02.epub'])).toBe('Lv999的村民');
+        expect(C.checkVolumes(['Lv999的村民 01.epub', 'Lv999的村民 02.epub']).duplicates).toEqual([]);
+        // v、vol 前面不是字母时照旧认
+        expect(C.volumeInfo('转生史莱姆 v10.epub').num).toBe(10);
+        expect(C.volumeInfo('Level 99 恶役千金 Vol.2.epub').num).toBe(2);
+        expect(C.volumeBookName(['转生史莱姆 v1.epub', '转生史莱姆 v2.epub'])).toBe('转生史莱姆');
+        // 季 / 部后面还有卷号
+        const s2 = C.volumeInfo('某某物语 第二季 03.txt');
+        expect([s2.major, s2.num, s2.label]).toEqual([2, 3, '第 2 季 第 3 卷']);
+        const names = ['某某物语 第二季 01.txt', '某某物语 第一季 02.txt', '某某物语 第二季 02.txt', '某某物语 第一季 01.txt'];
+        expect(C.sortVolumes(names)).toEqual(['某某物语 第一季 01.txt', '某某物语 第一季 02.txt', '某某物语 第二季 01.txt', '某某物语 第二季 02.txt']);
+        expect(C.checkVolumes(names)).toEqual({ duplicates: [], missing: [], unknown: 0 });
+        expect(C.checkVolumes(['a 第一部 第1卷.txt', 'a 第一部 第3卷.txt', 'a 第二部 第1卷.txt']).missing).toEqual([2]);
+        // 后面没有别的数字：季 / 部本身就是卷号（和以前一样）
+        expect(C.volumeInfo('某某物语 第二季.txt').num).toBe(2);
+        expect(C.volumeInfo('某某物语 第二季.txt').major).toBe(0);
+        expect(C.volumeInfo('某书 第一部 上.epub').num).toBe(1);
+    });
+
+    it('世界书合并只拷贝动到的条目：传进来的那本不变，没动的条目共用同一份', () => {
+        const wb = { 角色: { 甲: { 关键词: ['甲'], 内容: '甲的旧内容' }, 乙: { 关键词: ['乙'], 内容: '乙的内容' } }, 地点: { 山: { 关键词: ['山'], 内容: '一座山' } } };
+        const before = JSON.stringify(wb);
+        const r = C.mergeWorldbook(wb, { 角色: { 甲: { 关键词: ['甲', '阿甲'], 内容: '甲后来当了掌门' }, 丙: { 内容: '刚上山的弟子' } } }, { providedNames: new Set(['角色/甲']), replaceOnly: true });
+        expect(JSON.stringify(wb)).toBe(before);
+        expect(r.worldbook.角色.甲).toEqual({ 关键词: ['甲', '阿甲'], 内容: '甲后来当了掌门' });
+        expect(Object.keys(r.worldbook.角色)).toEqual(['甲', '乙', '丙']);
+        expect(r.worldbook.角色.乙).toBe(wb.角色.乙);
+        expect(r.worldbook.地点).toBe(wb.地点);
+        expect(r.worldbook.角色.甲).not.toBe(wb.角色.甲);
+        // 同一次里对同一条写两遍、改名，也都不动原来那本
+        const r2 = C.mergeWorldbook(wb, { 角色: { 甲真名: { 关键词: ['甲'], 内容: '知道真名后的完整版' } } }, { providedNames: new Set(['角色/甲']), replaceOnly: true });
+        expect(Object.keys(r2.worldbook.角色)).toEqual(['甲真名', '乙']);
+        expect(JSON.stringify(wb)).toBe(before);
+    });
+
+    it('手动改世界书、后面的层接着改：前面几层的状态都不变', async () => {
+        const engine = C.createEngine({
+            settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 0, tablesEnabled: false, aliasReplaceBy: 'text', divergenceEnabled: true },
+            callModel: async (_m, info) =>
+                reply({
+                    wb: { 角色: { 长安道人: { 关键词: ['长安道人'], 内容: `第 ${info.layer + 1} 层的完整内容` }, [`路人${info.layer}`]: { 关键词: [`路人${info.layer}`], 内容: '路过' } } },
+                    rewritten: info.layer === 1 ? '路长远换了条路走。\n长安道人跟了上去。' : undefined,
+                    judge: info.layer === 1 ? { 触发: true, 规则: '规则', 说明: '换了条路', 回归原文: false, 事实: ['路长远换了条路'] } : undefined,
+                }),
+        });
+        engine.prepare(NOVEL);
+        await engine.run();
+        const snap = () => [0, 1, 2].map((k) => JSON.stringify(engine.replay(k)));
+        const before = snap();
+        const s1 = engine.replay(1);
+        const s2 = engine.replay(2);
+        // 第 2 层没动「路人0」：和第 1 层共用同一个条目；动了的「长安道人」各是各的
+        expect(s2.worldbook.角色.路人0).toBe(s1.worldbook.角色.路人0);
+        expect(s1.worldbook.角色.长安道人.内容).toBe('第 1 层的完整内容');
+        expect(s2.worldbook.角色.长安道人.内容).toBe('第 2 层的完整内容');
+        expect(s1.divergence.notes).toEqual([]);
+        expect(s2.divergence.notes.length).toBe(1);
+        // 手动改、删（记在最后一层上）
+        engine.editEntry('角色', '路人0', { content: '手动改过' });
+        engine.deleteEntry('角色', '路人1');
+        const after = snap();
+        expect(after[0]).toBe(before[0]);
+        expect(after[1]).toBe(before[1]);
+        expect(engine.replay(1).worldbook.角色.路人0.内容).toBe('路过');
+        expect(engine.finalState().worldbook.角色.路人0.内容).toBe('手动改过');
+        expect(Object.keys(engine.finalState().worldbook.角色)).toEqual(['长安道人', '路人0']);
+    });
+
+    it('查看表格：后面的层新认出的主角称呼，导出时前面写进表格的也跟着换', async () => {
+        const replies = [
+            reply({ tb: { 角色特征表格: [{ 操作: '插入', 数据: { 角色名: '裘月寒', 性格: '对路长远和长安道人都冷淡' } }] } }),
+            reply({ alias: '长安道人', tb: {} }),
+        ];
+        const engine = C.createEngine({ settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 0, worldbookEnabled: false, aliasReplaceBy: 'text' }, tableTemplate: TEMPLATE, callModel: async () => replies.shift() });
+        engine.prepare(NOVEL);
+        await engine.run();
+        const cell = () => engine.exportTables()[1].data[1][2];
+        expect(cell()).toBe('对{{user}}和{{user}}都冷淡');
+        // 连着导出几次结果一样；改了替换方式马上跟着变
+        expect(cell()).toBe('对{{user}}和{{user}}都冷淡');
+        engine.settings.wordReplaceMode = 'text';
+        engine.settings.wordReplace = '冷淡 → 疏远';
+        expect(cell()).toBe('对{{user}}和{{user}}都疏远');
+        engine.settings.aliasReplaceBy = 'ai';
+        expect(cell()).toBe('对路长远和长安道人都疏远');
+    });
+});
