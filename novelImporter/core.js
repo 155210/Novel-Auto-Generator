@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.6';
+    const VERSION = '1.8.7';
 
     // ============================================
     // 默认配置
@@ -3175,7 +3175,41 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
         if (opts.bigSummary) {
             const st = byName.get(roles.summaryTable);
             const ev = byName.get(roles.eventTable);
-            if (st) actions.push({ type: 'insert', tableIndex: st.index, data: { 0: cleanCell(opts.bigSummary) } });
+            if (st) {
+                // v2 插件的大总结表除了正文还有「层级」「楼层范围」「涉及角色」三列，它只在自己做大总结时才填；
+                // 这里写的总结要一起填上（按列名找，模板里没有的列不写），不然导入后卡片上显示「没写楼层范围」
+                const colOf = (name) => st.columns.findIndex((c) => String(c ?? '').trim().replace(/^[#!！]+/, '') === name);
+                const content = cleanCell(opts.bigSummary);
+                const data = { [Math.max(0, colOf('内容'))]: content };
+                const put = (name, v) => {
+                    const ci = colOf(name);
+                    if (ci >= 0 && v && data[ci] === undefined) data[ci] = v;
+                };
+                put('层级', '大');
+                put('楼层范围', cleanCell(opts.summaryRange || ''));
+                if (colOf('涉及角色') >= 0) {
+                    // 和插件一样：第一列是名字的表里的角色（主角不算），按在总结里出现的次数取前 3 个，用 | 隔开
+                    const count = new Map();
+                    const seen = new Set();
+                    const see = (cell) => {
+                        const parts = nameParts(cell);
+                        if (!parts.length || canon(nameKey(parts[0])) === '\u0000主角') return;
+                        for (const n of parts) {
+                            if (n.length < 2 || seen.has(n)) continue;
+                            seen.add(n);
+                            const hits = content.split(n).length - 1;
+                            if (hits) count.set(parts[0], (count.get(parts[0]) || 0) + hits);
+                        }
+                    };
+                    for (const tb of t.template.tables) {
+                        if (!NAME_COLUMN.test(String(tb.columns[0] || ''))) continue;
+                        for (const row of t.rows[tb.index] || []) see(row[0]);
+                        for (const a of actions) if (a.type === 'insert' && a.tableIndex === tb.index) see(a.data[0]);
+                    }
+                    put('涉及角色', [...count.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n]) => n).join('|'));
+                }
+                actions.push({ type: 'insert', tableIndex: st.index, data });
+            }
             if (ev) {
                 for (let r = t.rows[ev.index].length - 1; r >= 0; r--) {
                     const k = `${ev.index}:${r}`;
@@ -3192,7 +3226,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const w = t.template.tables[a.tableIndex].columns.length;
             for (let c = 0; c < w; c++) if (a.data[c] === undefined) a.data[c] = '';
         }
-        return { actions, log };
+        return { actions, log, summaryIndex: opts.bigSummary && byName.get(roles.summaryTable) ? byName.get(roles.summaryTable).index : -1 };
     }
 
     /** 按插件的执行规则模拟一遍，得到本层之后的表格 */
@@ -3874,7 +3908,12 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
                 glossary: layer.translate && settings.glossaryEnabled ? mergeGlossary(st.glossary, keptTerms(p.terms)) : st.glossary,
                 // 第一次认出来的就定下来，后面的层不再改
                 protagonist: st.protagonist || (settings.protagonistName ? '' : p.protagonist || ''),
+                // 到这层为止出了几楼（跳过的层不出楼）、下一条大总结从第几楼算起：填大总结的「楼层范围」用
+                floors: (st.floors || 0) + (r.skipped ? 0 : 1),
+                summaryFrom: st.summaryFrom || 0,
             };
+            const floorNo = st.floors || 0;
+            const bigSummary = r.askedBigSummary ? p.bigSummary : '';
             next.aliases = mergeAliases(st.aliases, p.aliases, {
                 protagonistName: protagonistOf(settings, next),
                 blacklist: settings.aliasBlacklist,
@@ -3900,12 +3939,15 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             if (st.tables) {
                 const plan = planTableActions(st, p.tableOps, {
                     roles: settings.tableRoles,
-                    bigSummary: r.askedBigSummary ? p.bigSummary : '',
+                    bigSummary,
+                    // 这条总结写的是本层之前的事件：从上一次大总结之后的那一楼，到上一楼（楼号从 0 起，和酒馆里一样）
+                    summaryRange: floorNo > 0 ? `${Math.min(st.summaryFrom || 0, floorNo - 1)}-${floorNo - 1}` : '',
                     heroNames: [protagonistOf(settings, next), aliasTargetOf(settings), settings.personaName],
                 });
                 tableActions = plan.actions;
                 tableLog = plan.log;
                 next.tables = simulateTableActions(st, tableActions);
+                if (bigSummary && plan.summaryIndex >= 0) next.summaryFrom = floorNo;
             }
             const d = next.divergence;
             let divergenceStart = false;
