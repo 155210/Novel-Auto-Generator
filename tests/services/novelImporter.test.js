@@ -400,6 +400,26 @@ describe('记忆表格', () => {
         expect(next.rows[3]).toEqual([['c', '', '', '']]);
     });
 
+    it('大总结：表里有层级、楼层范围、涉及角色三列时一起填上', () => {
+        const tpl = C.parseTableTemplate({
+            tableStructure: [
+                { tableName: '角色特征表格', enable: true, columns: ['角色名', '特征'] },
+                { tableName: '事件历史', enable: true, columns: ['事件'] },
+                { tableName: '大总结', enable: true, columns: ['内容', '层级', '#楼层范围', '涉及角色'] },
+            ],
+        });
+        const st = { tables: C.createTableState(tpl) };
+        st.tables.rows[0] = [['路长远|小路', ''], ['裘月寒', ''], ['白裙少女', ''], ['{{user}}', '']];
+        st.tables.rows[1] = [['a'], ['b']];
+        const plan = C.planTableActions(
+            st,
+            { 角色特征表格: [{ 操作: '插入', 数据: { 角色名: '梅昭昭' } }] },
+            { bigSummary: '裘月寒与小路同行，裘月寒遇见梅昭昭和{{user}}', summaryRange: '3-7' },
+        );
+        const next = C.simulateTableActions(st, plan.actions);
+        expect(next.rows[2]).toEqual([['裘月寒与小路同行，裘月寒遇见梅昭昭和{{user}}', '大', '3-7', '裘月寒|路长远|梅昭昭']]);
+    });
+
     it('渲染成插件能执行的 tableEdit，列号按顺序，逗号引号已清理', () => {
         const s = C.renderTableEdit(
             [
@@ -2275,6 +2295,28 @@ describe('运行引擎', () => {
         const t = engine.exportTables();
         expect(t.find((x) => x.name === '大总结').data.slice(1)).toEqual([['前两层的总结']]);
         expect(t.find((x) => x.name === '事件历史').data.slice(1).map((r) => r[0])).toEqual(['事件3']);
+    });
+
+    it('大总结的楼层范围：从上一次总结之后的那一楼到上一楼', async () => {
+        const template = C.parseTableTemplate({
+            tableStructure: [
+                { tableName: '事件历史', enable: true, columns: ['事件'] },
+                { tableName: '大总结', enable: true, columns: ['内容', '层级', '楼层范围', '涉及角色'] },
+            ],
+        });
+        const engine = C.createEngine({
+            settings: { layerChars: 500, protagonistName: '路长远', reviewMode: 'off', retries: 1, aliasReplaceBy: 'text', tableRoles: { summaryThreshold: 1 } },
+            tableTemplate: template,
+            callModel: async (messages, info) => {
+                const r = reply({ title: `第${info.layer + 1}段`, tb: { 事件历史: [{ 操作: '插入', 数据: { 事件: `事件${info.layer + 1}` } }] } });
+                return messages[messages.length - 1].content.includes('大总结任务') ? r + `\n<大总结>总结到第${info.layer}层前</大总结>` : r;
+            },
+        });
+        engine.prepare(NOVEL);
+        await engine.run();
+        expect(engine.renderFloors().length).toBe(3);
+        const rows = engine.exportTables().find((x) => x.name === '大总结').data.slice(1);
+        expect(rows.map((r) => r.slice(1))).toEqual([['大', '0-0', ''], ['大', '1-1', '']]);
     });
 
     it('序列化后恢复，能接着跑', async () => {
