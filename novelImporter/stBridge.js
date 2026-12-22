@@ -492,6 +492,10 @@
         };
         change(profile, 'step_by_step', false);
         change(profile, 'isAiWriteTable', true);
+        // v2 的大总结由它自己的程序管：最新一层里对大总结表的插入、对事件历史的删除它当成 AI 乱写的，不执行。
+        // 重建到最后一层时正好是「最新一层」，那层写的大总结会丢、该删的事件还留着，接着它又自己发请求再总结一遍。
+        // 重建期间临时关掉它的自动大总结（原版没有这项，不用管），这些指令才会照着执行；结束后恢复
+        if (profile.id === 'v2') change(profile, 'v2_summary_enabled', false);
         for (const other of profile.others) change(other, 'isExtensionAble', false);
         if (opts.onMode) opts.onMode({ id: profile.id, label: profile.label, paused: profile.others.map((p) => p.label) });
         // 插件每执行一层都会 console.log 整个聊天和全部表格；开着开发者工具时这些对象不会被回收，
