@@ -31,6 +31,7 @@ function setup({ original, v2, legacyV2 = false, powerUser = {} }) {
                     i,
                     originalOn: (pu.muyoo_dataTable || {}).isExtensionAble,
                     v2Step: (pu.muyoo_dataTable_v2 || {}).step_by_step,
+                    v2Summary: (pu.muyoo_dataTable_v2 || {}).v2_summary_enabled,
                     matches: [chat[i].tableEditMatches, chat[i].tableEditMatches_v2],
                 });
             },
@@ -74,10 +75,19 @@ describe('小说导入：记忆表格插件识别原版 / v2', () => {
         let mode = null;
         const r = await ST.rebuildTables({ quietConsole: false, onMode: (m) => (mode = m) });
         expect(mode).toEqual({ id: 'v2', label: '记忆表格 v2', paused: ['记忆表格（原版）'] });
-        expect(seen).toEqual([{ i: 1, originalOn: false, v2Step: false, matches: [undefined, undefined] }]);
+        expect(seen).toEqual([{ i: 1, originalOn: false, v2Step: false, v2Summary: false, matches: [undefined, undefined] }]);
         expect(pu.muyoo_dataTable_v2.step_by_step).toBe(true);
+        // 自动大总结重建期间关掉（不然最后一层写的大总结会被 v2 跳过），原来没设过的结束后删掉
+        expect('v2_summary_enabled' in pu.muyoo_dataTable_v2).toBe(false);
         expect('isExtensionAble' in pu.muyoo_dataTable).toBe(false);
         expect(r.live[0].name).toBe('v2表');
+    });
+
+    it('只用原版时不去动 v2 的大总结开关', async () => {
+        const { ST, pu, seen } = setup({ original: true });
+        await ST.rebuildTables({ quietConsole: false });
+        expect(seen[0].v2Summary).toBe(undefined);
+        expect(pu.muyoo_dataTable_v2).toBe(undefined);
     });
 
     it('v2 关着时报它关着', async () => {
