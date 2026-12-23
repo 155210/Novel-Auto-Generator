@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.8';
+    const VERSION = '1.8.9';
 
     // ============================================
     // 默认配置
@@ -4836,6 +4836,8 @@ ${blocks}`;
                         .join('\n')}`,
                 );
             parts.push(`## 用户的修改意见\n${feedback}`);
+            // 一条意见连着用在很多层上：有的层根本没有意见说的问题，要让 AI 能说「这层不用改」，别硬改
+            if (opts.batch) parts.push('这条修改意见会一层接一层用在后面很多层上。这一层如果没有意见里说的问题，就只输出一个空的 <修改></修改>，什么都不要改，也不要输出别的。');
             parts.push(
                 [
                     '## 输出格式（只输出要改的地方，不要输出整层正文）',
@@ -4882,7 +4884,7 @@ ${blocks}`;
         async function editLayerInner(i, feedback, opts) {
             const old = E.results[i];
             if (!old || old.status !== 'done' || !old.finalParas) throw new Error('这一层还没完成');
-            const { prompt, paras, extras, wbNames } = buildEditPrompt(i, feedback, { withSource: !!opts.withSource });
+            const { prompt, paras, extras, wbNames } = buildEditPrompt(i, feedback, { withSource: !!opts.withSource, batch: !!opts.batch });
             const messages = buildMessages(prompt);
             const r = { ...old, calls: (old.calls || []).slice(), tokens: old.tokens ? { ...old.tokens } : undefined };
             // 这次给 AI 看过全文的条目也算，回的完整版可以整条替换
@@ -4901,6 +4903,8 @@ ${blocks}`;
             if (ed.full && !ed.ops.length) {
                 rec.problem = `AI 认为要整层重做：${ed.full}`;
                 keepLog();
+                // 连着改很多层时不整层重做（会动后面的层）：记下来跳过，让用户之后单独处理这层
+                if (opts.batch) return { mode: 'needs-full', reason: ed.full };
                 // 整层重做会动后面的层：别的层还在改时不做，让用户等那边改完再提
                 if (E.editing.size > 1 || E.running) throw new Error(`AI 认为这条意见要整层重做（${ed.full}），别的层正在改，等它们改完再提一次`);
                 const extra = { feedback, previousRaw: old.raw };
@@ -4924,6 +4928,12 @@ ${blocks}`;
             }
             const tbOut = extractTag(reply, '表格');
             if (!ed.ops.length && !wbNew && !ed.summary && !ed.facts.length && !(tbOut.closed && tbOut.content.trim())) {
+                // 连着改时 AI 回了空的 <修改>：这层没有意见说的问题，不算失败
+                if (opts.batch && extractTag(dropThinking(String(reply || ''), /<(?:修改|整层重做)>/), '修改').closed) {
+                    rec.problem = rec.problem || 'AI 认为这层不用改';
+                    keepLog();
+                    return { mode: 'none' };
+                }
                 rec.problem = rec.problem || '回复里没有能用的 <修改>';
                 keepLog();
                 throw new Error('回复里没有能用的 <修改>');
@@ -5005,8 +5015,76 @@ ${blocks}`;
             if (opts.review) {
                 E.reviewing = i;
                 emit('review', { index: i, result: r });
-            } else emit('run-end', { done: E.results.filter((x) => x && x.status === 'done').length, total: E.layers.length });
+            } else if (!opts.batch) emit('run-end', { done: E.results.filter((x) => x && x.status === 'done').length, total: E.layers.length });
             return { mode: 'edit', result: r, applied: ap.applied, bad: ap.bad.length, facts: ed.facts, worldbook: wbCount, table: tableChanged };
+        }
+
+        /**
+         * 同一条修改意见从第 from 层起一层接一层地改，直到第 opts.to 层（从 0 数，含这层；不给就到最后一层）。
+         * 每层和单层「按要求改」一样只改相关段落；AI 认为这层不用改就跳过，认为要整层重做的也跳过（记下来）。
+         * 按顺序跑：前一层改完的摘要、事实，后一层发请求时就能用上。
+         * 某层失败保留原样接着往后改；连着两层失败就停下（多半是接口或模型出问题，别白花钱）。
+         * onLayer(k, {ok, res, error}) 每层完了调一次。点停止就停，点暂停就在当前层改完后停。
+         */
+        async function editLayerRange(from, feedback, opts = {}, onLayer) {
+            if (E.running) throw new Error('正在处理中');
+            if (E.editing.size) throw new Error(`第 ${[...E.editing].map((x) => x + 1).join('、')} 层正在按要求改，等改完再来`);
+            const last = Number.isInteger(opts.to) ? Math.min(opts.to, E.layers.length - 1) : E.layers.length - 1;
+            if (last < from) throw new Error('结束层不能在开始层前面');
+            const todo = [];
+            for (let k = from; k <= last; k++) if (E.results[k] && E.results[k].status === 'done' && E.results[k].finalParas) todo.push(k);
+            if (!todo.length) throw new Error('这几层里没有完成的层');
+            E.running = true;
+            E.stopRequested = false;
+            E.pauseRequested = false;
+            E.pauseAfterCurrent = false;
+            const out = { edited: [], unchanged: [], needsFull: [], failed: [], stopped: false, total: todo.length };
+            let failRun = 0;
+            try {
+                for (const k of todo) {
+                    if (E.stopRequested) {
+                        out.stopped = true;
+                        break;
+                    }
+                    if (E.pauseRequested || E.pauseAfterCurrent) {
+                        out.userPaused = k;
+                        break;
+                    }
+                    E.editing.add(k);
+                    emit('edit-range-layer', { index: k });
+                    try {
+                        const res = await editLayerInner(k, feedback, { withSource: !!opts.withSource, batch: true });
+                        if (!res) {
+                            out.stopped = true;
+                            break;
+                        }
+                        failRun = 0;
+                        if (res.mode === 'needs-full') out.needsFull.push({ index: k, reason: res.reason });
+                        else if (res.mode === 'none') out.unchanged.push(k);
+                        else out.edited.push(k);
+                        if (onLayer) onLayer(k, { ok: true, res });
+                    } catch (err) {
+                        if (E.stopRequested || err.message === 'ABORTED') {
+                            out.stopped = true;
+                            break;
+                        }
+                        out.failed.push({ index: k, error: err.message });
+                        if (onLayer) onLayer(k, { ok: false, error: err.message });
+                        if (++failRun >= 2) {
+                            out.paused = { index: k, error: err.message };
+                            break;
+                        }
+                    } finally {
+                        E.editing.delete(k);
+                    }
+                }
+            } finally {
+                E.running = false;
+                E.pauseRequested = false;
+                E.pauseAfterCurrent = false;
+            }
+            emit('run-end', { done: E.results.filter((x) => x && x.status === 'done').length, total: E.layers.length });
+            return out;
         }
 
         /** 审阅里按意见改：照设置先只改相关段落，或者整层重做 */
@@ -6456,6 +6534,7 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
             reject,
             rejectSmart,
             editLayer,
+            editLayerRange,
             redoWithPrompt,
             redoWithFeedback,
             regenJson,
