@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.9';
+    const VERSION = '1.8.10';
 
     // ============================================
     // 默认配置
@@ -257,6 +257,7 @@ P段号 |  | ++新段落          在该段之后另起一段
         titleTag: 'bt',
         floorTags: '',
         floorTagsBefore: '', // 额外放在标题和正文之间的标签，逗号分隔
+        bodyInlineTags: 'TimeFormat', // 夹在正文中间时留在原位置的标签（不挪到正文前后），逗号分隔
         wordReplace: '', // 词语替换：每行「原词 → 新词」
         wordReplaceMode: 'ai', // ai：写进提示词让 AI 输出时按语境换；text：导出和导入酒馆时按文字直接换 // 额外放进楼层的标签：从 AI 原始回复里取，放在正文后面，逗号分隔
         bodyTag: '正文',
@@ -472,18 +473,38 @@ P段号 |  | ++新段落          在该段之后另起一段
         return blocks;
     }
 
-    function splitBodyBlocks(text, bodyTag) {
+    function splitBodyBlocks(text, bodyTag, keepTags) {
         const extras = [];
+        const kept = [];
+        // keepTags：留在正文原位置的标签（比如分散在每个场景开头的 TimeFormat）。只有夹在正文中间的留下（并成一行，免得被拆成几段），
+        // 在正文最前面、前面还没有正文的那块照旧拿出来，放到「正文前面的标签」那里
+        const keep = new Set((keepTags || []).map((t) => String(t).trim().toLowerCase()).filter(Boolean));
+        const src = String(text || '');
         const re = /^[ \t\uE000\uE001]*<([^<>\/\s][^<>\/]{0,40}?)>([\s\S]*?)<\/\1>[ \t\uE000\uE001]*$/gm;
-        const body = String(text || '').replace(re, (m, tag, inner) => {
+        const body = src.replace(re, (m, tag, inner, at) => {
             const name = String(tag).trim().toLowerCase();
             if (INLINE_TAGS.has(name)) return m;
             // AI 把正文本身包在 <正文>…</正文> 里（比如 <改写正文> 里又套了一层）：去掉标签、留下里面的正文，不能连正文一起删
             if (name === String(bodyTag || '').toLowerCase()) return String(inner).replace(/^\n+|\n+$/g, '');
+            if (keep.has(name) && !PROTOCOL_TAGS.has(name)) {
+                const before = src.slice(0, at).replace(new RegExp(re.source, 'gm'), '').replace(new RegExp(`</?${String(bodyTag || '正文').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}>`, 'g'), '').replace(/[\s\uE000\uE001]/g, '');
+                if (before) {
+                    // 高亮标记去掉再并成一行；这块里有标过的，整行标上
+                    const one = String(inner).replace(/[\uE000\uE001]/g, '').split('\n').map((l) => l.trim()).filter(Boolean).join(' ');
+                    const block = `<${tag}>${one}</${tag}>`;
+                    kept.push(block);
+                    return /[\uE000\uE001]/.test(m) ? `\uE000${block}\uE001` : block;
+                }
+            }
             if (!PROTOCOL_TAGS.has(name)) extras.push(m.trim());
             return '';
         });
-        return { body: body.replace(/\n{3,}/g, '\n\n'), extras };
+        return { body: body.replace(/\n{3,}/g, '\n\n'), extras, kept };
+    }
+
+    /** 设置里「留在正文原位置的标签」 */
+    function inlineTagList(s) {
+        return splitTagList(s && s.bodyInlineTags !== undefined ? s.bodyInlineTags : DEFAULT_SETTINGS.bodyInlineTags);
     }
 
     // 只有符号的分隔线（---、***、=====）
@@ -4235,7 +4256,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             const prev = i > 0 ? E.results[i - 1] : null;
             const prevDone = prev && prev.status === 'done';
             const tailN = Math.max(0, Number(settings.prevTailChars) || 0);
-            const prevTail = prevDone && tailN && prev.finalParas ? tailText(splitBodyBlocks(prev.finalParas.join('\n'), settings.bodyTag).body, tailN) : '';
+            const prevTail = prevDone && tailN && prev.finalParas ? tailText(splitBodyBlocks(prev.finalParas.join('\n'), settings.bodyTag, inlineTagList(settings)).body, tailN) : '';
             // 翻译时把上一层原文结尾也带上同样字数，AI 对照着看上一层最后几句有没有漏译
             const prevSourceTail = prevTail && i > 0 && E.layers[i - 1].translate ? tailText(E.layers[i - 1].paras.map((p) => p.text).join('\n'), tailN) : '';
             // 像表格一样带「最新的一份」：上一层没输出这个标签，就往前找最近一次有的，状态不会断
@@ -4760,7 +4781,7 @@ ${blocks}`;
             const layer = E.layers[i];
             const st = replay(i);
             const tr = !!layer.translate;
-            const split = splitBodyBlocks(r.finalParas.join('\n'), s.bodyTag);
+            const split = splitBodyBlocks(r.finalParas.join('\n'), s.bodyTag, inlineTagList(s));
             const paras = split.body.split('\n');
             let wbNames = [];
             const parts = [
@@ -4786,7 +4807,7 @@ ${blocks}`;
             // 上一层结尾：改开头时要接得上
             const prev = i > 0 ? E.results[i - 1] : null;
             const tailN = Math.max(0, Number(s.prevTailChars) || 0);
-            const prevTail = prev && prev.status === 'done' && tailN && prev.finalParas ? tailText(splitBodyBlocks(prev.finalParas.join('\n'), s.bodyTag).body, tailN) : '';
+            const prevTail = prev && prev.status === 'done' && tailN && prev.finalParas ? tailText(splitBodyBlocks(prev.finalParas.join('\n'), s.bodyTag, inlineTagList(s)).body, tailN) : '';
             if (prevTail) parts.push(`## 上一层正文的结尾（只用来承接，不要改、不要重复）\n<上一层结尾>\n${prevTail}\n</上一层结尾>`);
             const un = buildUserNameSection(s, st, tr);
             if (un) parts.push(un);
@@ -4989,7 +5010,7 @@ ${blocks}`;
             const finalParas = ap.paras.concat(extras);
             // 高亮：原来标的照留，这次改出来的段落整段标上
             const oldMarked = markedParas(i);
-            const markedBase = oldMarked ? splitBodyBlocks(oldMarked.join('\n'), settings.bodyTag).body.split('\n') : paras;
+            const markedBase = oldMarked ? splitBodyBlocks(oldMarked.join('\n'), settings.bodyTag, inlineTagList(settings)).body.split('\n') : paras;
             const wrap = (t) => (stripMarks(t).trim() ? MARK_OPEN + stripMarks(t) + MARK_CLOSE : t);
             const markedOps = ed.ops.map((o) => ({ ...o, lines: o.lines.map(wrap) }));
             const markedNew = markedBase.length === paras.length ? applyEditOps(markedBase, markedOps).paras.concat(extras) : null;
@@ -5118,7 +5139,7 @@ ${blocks}`;
             const tags = jsonPartTags(part);
             jsonWbNames = [];
             const r = E.results[i];
-            const body = splitBodyBlocks(r.finalParas.join('\n'), settings.bodyTag).body;
+            const body = splitBodyBlocks(r.finalParas.join('\n'), settings.bodyTag, inlineTagList(settings)).body;
             const jsonTags = tags.filter((t) => JSON_TAGS.includes(t));
             const parts = [`你是小说资料整理助手。下面是一部小说第 ${i + 1} 层已经定稿的正文。正文不用改、也不要输出；只按要求输出这一层的 ${tags.map((t) => `<${t}>`).join('、')}${tags.length > 1 ? ` ${tags.length} 段` : ''}${jsonTags.length ? `，${jsonTags.map((t) => `<${t}>`).join('、')} 都必须是能被 JSON.parse 解析的合法 JSON（键和字符串用英文双引号，字符串里的双引号写成 \\"，不要注释、尾逗号、代码块标记）` : ''}。`];
             const div = tags.includes('改写判定') ? buildDivergenceSection(s, st, !!E.layers[i].translate) : '';
@@ -5566,7 +5587,7 @@ ${blocks}`;
                 if (JSON.stringify(blocks) !== JSON.stringify(layerTagBlocks(i))) {
                     nr.tagBlocks = blocks;
                     // 正文里夹着的标签块已经算进上面那份了，从正文里拿掉，免得删了又冒出来
-                    const split = splitBodyBlocks((nr.finalParas || []).join('\n'), settings.bodyTag);
+                    const split = splitBodyBlocks((nr.finalParas || []).join('\n'), settings.bodyTag, inlineTagList(settings));
                     if (split.extras.length) {
                         nr.finalParas = split.body.split('\n').filter((l) => l.trim());
                         nr.markedParas = null;
@@ -5820,7 +5841,7 @@ ${blocks}`;
                 // 色情标记放在标题最后（续标题不跟着带，每层按自己的判定）
                 if (settings.nsfwMarkEnabled !== false && r.parsed && r.parsed.nsfw === true && String(settings.nsfwMark ?? '🔞').trim()) heading += String(settings.nsfwMark ?? '🔞').trim();
                 const parts = floorParts(i, r.finalParas);
-                const layout = floorTagLayout(r, parts.extras);
+                const layout = floorTagLayout(r, parts.extras, parts.kept);
                 const floor = {
                     layer: i,
                     title: conv(r.parsed.title),
@@ -5935,7 +5956,7 @@ ${blocks}`;
         }
 
         /** 楼层里正文前、正文后各放哪些标签块：「放正文前面」里写了的标签（包括从正文里挪出来的）放前面 */
-        function floorTagLayout(r, extras) {
+        function floorTagLayout(r, extras, kept = []) {
             const beforeNames = splitTagList(settings.floorTagsBefore);
             const isBefore = (x) => beforeNames.some((t) => x.startsWith(`<${t}>`));
             // 手动编辑过标签块：只用编辑后的那份（正文里之后又夹进来的照样带上），不再从回复里补
@@ -5945,9 +5966,11 @@ ${blocks}`;
             }
             const before = extras.filter(isBefore);
             const after = extras.filter((x) => !isBefore(x));
+            // 留在正文里的同名标签也算已经有了：不再从回复里取一份放到正文前后（回复里第一块正是正文里的那块）
+            const have = extras.concat(kept);
             return {
-                before: before.concat(floorTagBlocks(r, extras, settings.floorTagsBefore)),
-                after: after.concat(floorTagBlocks(r, extras, splitTagList(settings.floorTags).concat(parseCustomTags(settings.customTags).map((t) => t.tag).filter((t) => !beforeNames.includes(t))).join(','))),
+                before: before.concat(floorTagBlocks(r, have, settings.floorTagsBefore)),
+                after: after.concat(floorTagBlocks(r, have, splitTagList(settings.floorTags).concat(parseCustomTags(settings.customTags).map((t) => t.tag).filter((t) => !beforeNames.includes(t))).join(','))),
             };
         }
 
@@ -5955,17 +5978,18 @@ ${blocks}`;
         function layerTagBlocks(i) {
             const r = E.results[i];
             if (!r || r.status !== 'done') return [];
-            const layout = floorTagLayout(r, floorParts(i, r.finalParas || []).extras);
+            const fp = floorParts(i, r.finalParas || []);
+            const layout = floorTagLayout(r, fp.extras, fp.kept);
             return layout.before.concat(layout.after);
         }
 
         /** 楼层正文拆成：正文段落（别的标签块拿掉）+ 拿出来的标签块 */
         function floorParts(i, paras) {
             const layer = E.layers[i];
-            const split = splitBodyBlocks(paras.join('\n'), settings.bodyTag);
+            const split = splitBodyBlocks(paras.join('\n'), settings.bodyTag, inlineTagList(settings));
             const clean = split.body.split('\n').filter((l) => stripMarks(l).trim().length > 0);
             const dropFirst = settings.titleMode === 'original' && !!(layer.chapters || []).length;
-            return { paras: fixSeparators(formatBodyHeadings(clean, settings, E.stats.chapterUnit, { dropFirst, chapters: layer.chapters }), settings.titleTag), extras: split.extras };
+            return { paras: fixSeparators(formatBodyHeadings(clean, settings, E.stats.chapterUnit, { dropFirst, chapters: layer.chapters }), settings.titleTag), extras: split.extras, kept: split.kept };
         }
 
         function finalState() {

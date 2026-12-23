@@ -990,7 +990,13 @@
                 key: 'floorTagsBefore',
                 label: '楼层里额外放在正文前面的标签',
                 type: 'text',
-                hint: '逗号分隔，比如 TimeFormat。放在标题和正文之间；从 AI 原始回复里取，夹在正文里的同名标签也挪到这里',
+                hint: '逗号分隔，比如 TimeFormat。放在标题和正文之间；从 AI 原始回复里取，正文最前面的同名标签也挪到这里（夹在正文中间的看下一项）',
+            },
+            {
+                key: 'bodyInlineTags',
+                label: '夹在正文中间时留在原位置的标签',
+                type: 'text',
+                hint: '逗号分隔，默认 TimeFormat。AI 在每个场景开头写的这些标签留在正文里原来的位置，不挪到正文前后；正文最前面的那块照旧放到「正文前面的标签」那里。清空就全部挪走（以前的做法）。是显示和导出时换算的，不用重跑',
             },
             {
                 key: 'floorTags',
@@ -1073,7 +1079,7 @@
         `chapterRegex adRemovePrevLine repeatParaLimit repeatParaMinChars keepSeparatorLines cleanKeep
          glossaryMax bodyTitleFormat bodyBlankLines compareRegex
          maxPatchChars outputFormat jsonReminder extraRules prevTailChars carryTags recapLayers
-         aliasBlacklist aliasReplaceBy aliasAmbiguous customTags floorTagsBefore floorTags
+         aliasBlacklist aliasReplaceBy aliasAmbiguous customTags floorTagsBefore bodyInlineTags floorTags
          worldbookContextChars wbUpdateMode floorSummaryTemplate plotPosition plotDepth plotOrder plotAutoIncrement
          tableMessageTemplate tableRoles.singleRow tableRoles.appendOnly tableRoles.multiRow tableRoles.eventTable tableRoles.summaryTable tablePrompt tableContextRows tableContextAll
          extraBody apiTimeout retries netRetries layerDelayMin layerDelayMax`.split(/\s+/),
