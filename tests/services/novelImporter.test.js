@@ -1816,6 +1816,47 @@ describe('运行引擎', () => {
         expect(engine.results[0]).toBe(cur);
     });
 
+    it('按要求改往后连着改：同一个要求逐层改到指定层，不用改的、要整层重做的跳过，失败的保留', async () => {
+        // 第 1 层改一段，第 2 层回空的 <修改>（不用改），第 3 层说要整层重做
+        const edit = { 0: '<修改>\n[E1] 替换：第一层改好。\n</修改>', 1: '<修改></修改>', 2: '<整层重做>要整体换写法</整层重做>' };
+        const { engine, calls } = makeEngine((layer, last) => (/你是小说修改助手/.test(last) ? edit[layer] : normal(layer)));
+        await engine.run();
+        expect(engine.layers.length).toBe(3);
+        const keep1 = engine.results[1];
+        const keep2 = engine.results[2];
+        const seen = [];
+        const out = await engine.editLayerRange(0, '把雨声删掉', { to: 2 }, (k, x) => seen.push([k, x.ok && x.res.mode]));
+        expect(seen).toEqual([[0, 'edit'], [1, 'none'], [2, 'needs-full']]);
+        expect([out.edited, out.unchanged, out.needsFull.map((x) => x.index), out.failed]).toEqual([[0], [1], [2], []]);
+        expect(engine.results[0].finalParas[0]).toBe('第一层改好。');
+        expect(engine.results[1].finalParas).toEqual(keep1.finalParas);
+        expect(engine.results[2].finalParas).toEqual(keep2.finalParas);
+        // 连着改时提示词告诉 AI 这层没问题就回空的修改；没有整层重做请求
+        const editCalls = calls.filter((c) => c.info.purpose === 'edit');
+        expect(editCalls.length).toBe(3);
+        expect(editCalls[0].messages.map((m) => m.content).join('\n')).toContain('只输出一个空的 <修改></修改>');
+        expect(calls[calls.length - 1].info.purpose).toBe('edit');
+        expect(engine.running).toBeFalsy();
+        expect(engine.editing.size).toBe(0);
+        // 只改到第 2 层：第 3 层不发请求；某层失败保留原样，接着往后
+        edit[0] = '我不知道';
+        edit[1] = '<修改>\n[E1] 替换：第二层改好。\n</修改>';
+        const n = calls.length;
+        const cur0 = engine.results[0];
+        const out2 = await engine.editLayerRange(0, '再改', { to: 1 });
+        expect(calls.length - n).toBe(2);
+        expect(out2.failed.map((x) => x.index)).toEqual([0]);
+        expect(out2.edited).toEqual([1]);
+        expect(engine.results[0]).toBe(cur0);
+        expect(engine.results[1].finalParas[0]).toBe('第二层改好。');
+        // 连着两层失败就停下
+        edit[0] = edit[1] = edit[2] = '我不知道';
+        const out3 = await engine.editLayerRange(0, '又改', {});
+        expect(out3.failed.length).toBe(2);
+        expect(out3.paused.index).toBe(1);
+        await expect(engine.editLayerRange(2, 'x', { to: 1 })).rejects.toThrow('结束层');
+    });
+
     it('按意见只改几处：第一层也带上事实账本、改写安排和专属提示词', async () => {
         const calls = [];
         const engine = C.createEngine({

@@ -7403,13 +7403,20 @@ onmessage = async (e) => {
         const rerollBtn0 = canFix ? '<button id="nim-reroll" class="nim-btn" title="同样的提示词再要一次，后面的层保留">重 roll</button>' : '';
         // 只改几段时可以勾「带上原文」：翻译层本来就带，不显示
         const srcBox = !fullMode && !e.layers[i].translate ? `<label class="nim-muted nim-dock-src"><input type="checkbox" id="nim-edit-src"${State.editWithSource ? ' checked' : ''}> 带上原文</label>` : '';
+        // 「按要求改」也能像「只重新输出这部分」那样一层接一层往后改，改到第几层自己填
+        const laterDone = e.results.slice(i + 1).some((x) => x && x.status === 'done');
+        const tailTo = Number.isInteger(State.editTailTo) && State.editTailTo > i + 1 && State.editTailTo <= e.layers.length ? State.editTailTo : e.layers.length;
+        const tailRow =
+            !fullMode && laterDone
+                ? `<div class="nim-dock-acts nim-dock-tail"><label class="nim-muted nim-dock-src"><input type="checkbox" id="nim-edit-tail"${State.editTail ? ' checked' : ''}> 同一个要求往后连着改，改到第</label><input type="number" id="nim-edit-to" class="nim-input" style="width:5em" min="${i + 1}" max="${e.layers.length}" value="${tailTo}"><span class="nim-muted">层（共 ${e.layers.length} 层）</span></div>`
+                : '';
         let dock = '';
         if (reviewing)
             dock = `<div class="nim-dock-fb"><textarea id="nim-feedback" class="nim-input" rows="1" placeholder="哪里不满意？写给 AI"></textarea><button id="nim-reject" class="nim-btn">${fullMode ? '按意见重做' : '按意见改'}</button></div>
                <div class="nim-dock-acts">${undoBtn0}${rerollBtn0}${srcBox}<button id="nim-accept" class="nim-btn primary nim-dock-main">可以，继续下一层</button></div>`;
         else if (canFix)
             dock = `<div class="nim-dock-fb"><textarea id="nim-layer-fb" class="nim-input" rows="1" placeholder="想怎么改？写给 AI"></textarea><button id="nim-layer-fb-go" class="nim-btn primary">${fullMode ? '按要求重做' : '按要求改'}</button></div>
-               ${undoBtn0 || rerollBtn0 || srcBox ? `<div class="nim-dock-acts">${undoBtn0}${rerollBtn0}${srcBox || `<span class="nim-muted nim-dock-tip">${fullMode ? '会整层重新输出' : 'AI 只改要改的几段'}</span>`}</div>` : ''}`;
+               ${undoBtn0 || rerollBtn0 || srcBox ? `<div class="nim-dock-acts">${undoBtn0}${rerollBtn0}${srcBox || `<span class="nim-muted nim-dock-tip">${fullMode ? '会整层重新输出' : 'AI 只改要改的几段'}</span>`}</div>` : ''}${tailRow}`;
         const st = layerState(r, i, e);
         const dtab = ['body', 'changes', 'wb', 'more'].includes(State.detailTab) ? State.detailTab : 'body';
         const tabBtn = (k, t, c) => `<button class="nim-dtab ${dtab === k ? 'on' : ''}" data-dtab="${k}">${t}${c ? ` <span class="nim-chip-n">${c}</span>` : ''}</button>`;
@@ -7497,6 +7504,7 @@ onmessage = async (e) => {
                 if (!fb) return toast('请先写修改要求', 'warning');
                 const keepLater = keepLaterChecked();
                 const editMode = State.settings.feedbackEditMode !== 'full';
+                if (editMode && $('nim-edit-tail') && $('nim-edit-tail').checked) return runEditTail(i, fb);
                 if (!editMode && e.editing && e.editing.size) return toast(`整层重做要等第 ${[...e.editing].map((x) => x + 1).join('、')} 层改完`, 'warning');
                 if (!keepLater && hasLater && !confirm(`第 ${i + 2} 层及之后的结果会清空，确定吗？`)) return;
                 collectFields();
@@ -7511,6 +7519,10 @@ onmessage = async (e) => {
                 await ensureOutputRules();
                 await runRedo(e.redoWithFeedback(i, fb, { keepLater }), i, '按要求重做');
             };
+        const tailChk = $('nim-edit-tail');
+        if (tailChk) tailChk.onchange = () => (State.editTail = tailChk.checked);
+        const tailInp = $('nim-edit-to');
+        if (tailInp) tailInp.onchange = () => (State.editTailTo = parseInt(tailInp.value, 10) || undefined);
         const jsonBtn = $('nim-json-go');
         if (jsonBtn)
             jsonBtn.onclick = async () => {
@@ -7839,6 +7851,75 @@ onmessage = async (e) => {
         }
     }
 
+    /** 改动带出来的新事实记进事实账本，从下一层起生效 */
+    function recordEditFacts(i, facts) {
+        const have = new Set((State.ledgerManual || []).map((m) => m.text));
+        const add = (facts || []).filter((f) => !have.has(f));
+        if (!add.length) return;
+        State.ledgerManual = [...(State.ledgerManual || []), ...add.map((text) => ({ from: i + 1, text }))];
+        log(`第 ${i + 1} 层改动带出的新事实，已记进事实账本（第 ${i + 2} 层起生效）：${add.join('；')}`);
+        if (!State.settings.divergenceEnabled) log('提醒：设置里「启用剧情改写强规则」没开，事实账本不会发给 AI');
+    }
+
+    /** 同一个要求从第 i 层往后连着改到填的那层：一层接一层，每层只改相关段落 */
+    async function runEditTail(i, fb) {
+        const e = State.engine;
+        const toN = parseInt(($('nim-edit-to') && $('nim-edit-to').value) || '', 10);
+        const to = Number.isFinite(toN) ? Math.min(Math.max(toN, 1), e.layers.length) - 1 : e.layers.length - 1;
+        if (to < i) return toast(`结束层不能比第 ${i + 1} 层还靠前`, 'warning');
+        if (e.editing && e.editing.size) return toast(`第 ${[...e.editing].map((x) => x + 1).join('、')} 层正在按要求改，等改完再来`, 'warning');
+        State.editTailTo = to + 1;
+        collectFields();
+        State.stopped = false;
+        log(`从第 ${i + 1} 层到第 ${to + 1} 层按同一个要求连着改：${fb}`);
+        await ensureOutputRules();
+        let out;
+        try {
+            const job = e.editLayerRange(i, fb, { to, withSource: !!State.editWithSource }, (k, x) => {
+                if (!x.ok) log(`第 ${k + 1} 层没改成，保留原样：${x.error}`);
+                else if (x.res.mode === 'none') log(`第 ${k + 1} 层：AI 认为这层没有要改的地方，没动`);
+                else if (x.res.mode === 'needs-full') log(`第 ${k + 1} 层：AI 认为这层只改几段做不到（${x.res.reason}），先跳过，之后可以单独在这层整层重做`);
+                else {
+                    log(`第 ${k + 1} 层：正文改了 ${x.res.applied} 处${x.res.bad ? `，${x.res.bad} 处段号对不上没用上` : ''}${x.res.worldbook ? `，世界书新增或更新 ${x.res.worldbook} 条` : ''}${x.res.table ? '，表格换成新的' : ''}`);
+                    recordEditFacts(k, x.res.facts);
+                }
+                saveProgress();
+                renderAll();
+            });
+            renderButtons();
+            renderDetail();
+            out = await job;
+        } catch (err) {
+            log(`连着改没开始：${err.message}`);
+            toast(`没开始：${err.message}`, 'error');
+            saveProgress();
+            renderAll();
+            return;
+        }
+        if (out.edited.length && State.fbDrafts) {
+            delete State.fbDrafts[`layer:${i}`];
+            if (State.selected === i && $('nim-layer-fb')) $('nim-layer-fb').value = '';
+        }
+        const list = (xs) => xs.map((x) => (typeof x === 'number' ? x : x.index) + 1).join('、');
+        let msg = `连着改完：${out.total} 层里改了 ${out.edited.length} 层`;
+        if (out.unchanged.length) msg += `，${out.unchanged.length} 层不用改`;
+        if (out.needsFull.length) msg += `，第 ${list(out.needsFull)} 层要整层重做（跳过了）`;
+        if (out.failed.length) msg += `，第 ${list(out.failed)} 层没改成（保留原样）`;
+        if (out.stopped) msg += '，已停止';
+        if (out.userPaused !== undefined) {
+            msg += `，已暂停。要接着改就打开第 ${out.userPaused + 1} 层，勾「往后连着改」再点一次`;
+            State.selected = out.userPaused;
+        }
+        if (out.paused) {
+            msg += `。连着两层失败（${out.paused.error}），停在第 ${out.paused.index + 1} 层，后面的层没动`;
+            State.selected = out.paused.index;
+        }
+        log(msg);
+        toast(msg, out.failed.length || out.needsFull.length || out.stopped || out.paused ? 'warning' : 'success');
+        saveProgress();
+        renderAll();
+    }
+
     /** 按意见只改几处：等结果、写日志、刷新 */
     async function runEdit(job, i) {
         renderButtons();
@@ -7859,14 +7940,7 @@ onmessage = async (e) => {
             } else if (res.mode === 'full') log(`第 ${i + 1} 层：AI 认为要整层重做（${res.reason || ''}），已整层重做`);
             else {
                 log(`第 ${i + 1} 层：正文改了 ${res.applied} 处${res.bad ? `，${res.bad} 处段号对不上没用上` : ''}${res.worldbook ? `，世界书新增或更新 ${res.worldbook} 条` : ''}${res.table ? '，表格换成新的' : ''}，其余没动`);
-                // 改动带出来的新事实记进事实账本，从下一层起生效
-                const have = new Set((State.ledgerManual || []).map((m) => m.text));
-                const add = (res.facts || []).filter((f) => !have.has(f));
-                if (add.length) {
-                    State.ledgerManual = [...(State.ledgerManual || []), ...add.map((text) => ({ from: i + 1, text }))];
-                    log(`第 ${i + 1} 层改动带出的新事实，已记进事实账本（第 ${i + 2} 层起生效）：${add.join('；')}`);
-                    if (!State.settings.divergenceEnabled) log('提醒：设置里「启用剧情改写强规则」没开，事实账本不会发给 AI');
-                }
+                recordEditFacts(i, res.facts);
                 toast(`正文改了 ${res.applied} 处${res.worldbook ? `，世界书 ${res.worldbook} 条` : ''}`, 'success');
             }
         } catch (err) {
