@@ -1477,6 +1477,31 @@ describe('运行引擎', () => {
         expect(plain.engine.renderFloors()[0].mes).not.toContain('Plotline');
     });
 
+    it('TimeFormat 夹在正文中间时留在原位置，只有正文最前面那块放到正文前面', async () => {
+        const { engine } = makeEngine((layer, last) => (/你是小说修改助手/.test(last) ? '<修改>\n[E2] 后面插入：<TimeFormat>\n『第二天 早上』\n</TimeFormat>\n</修改>' : normal(layer)), { floorTagsBefore: 'TimeFormat' });
+        await engine.run();
+        const r = engine.results[0];
+        r.finalParas = ['<TimeFormat>', '『第一天 夜』', '</TimeFormat>', ...r.finalParas.slice(0, 2), '<TimeFormat>', '『第一天 深夜』', '</TimeFormat>', ...r.finalParas.slice(2)];
+        r.markedParas = null;
+        const mes = engine.renderFloors()[0].mes;
+        const body = mes.slice(mes.indexOf('<正文>'), mes.indexOf('</正文>'));
+        // 开头那块在正文前面，中间那块并成一行留在原位，没有重复
+        expect(mes.indexOf('『第一天 夜』') < mes.indexOf('<正文>')).toBe(true);
+        expect(body).toContain('<TimeFormat>『第一天 深夜』</TimeFormat>');
+        expect(body).not.toContain('第一天 夜』');
+        expect(mes.split('<TimeFormat>').length).toBe(3);
+        // 按要求改时 AI 看得到中间那块（带段号），新插进去的也留在原位
+        await engine.editLayer(0, '把时间分散到每个场景');
+        const mes2 = engine.renderFloors()[0].mes;
+        const body2 = mes2.slice(mes2.indexOf('<正文>'), mes2.indexOf('</正文>'));
+        expect(body2).toContain('<TimeFormat>『第二天 早上』</TimeFormat>');
+        expect(body2).toContain('<TimeFormat>『第一天 深夜』</TimeFormat>');
+        // 清空设置就照旧全挪到正文前面
+        engine.settings.bodyInlineTags = '';
+        const mes3 = engine.renderFloors()[0].mes;
+        expect(mes3.slice(mes3.indexOf('<正文>'), mes3.indexOf('</正文>'))).not.toContain('TimeFormat');
+    });
+
     it('AI 在补丁、按要求改里写了 ⟪⟫：正文里去掉，换成高亮；旧存档里漏进去的也清掉', async () => {
         let eng = null;
         const { engine } = makeEngine((layer, last) => {
@@ -2458,6 +2483,7 @@ describe('翻译模式', () => {
         expect(C.splitBodyBlocks('第一段\n<Calculated_data>\n次数: 1\n</Calculated_data>\n<b>粗体</b>不动\n<表格>{}</表格>\n<tableEdit>\ninsertRow(0, {})\n</tableEdit>\n最后一段', '正文')).toEqual({
             body: '第一段\n\n<b>粗体</b>不动\n\n\n最后一段'.replace(/\n{3,}/g, '\n\n'),
             extras: ['<Calculated_data>\n次数: 1\n</Calculated_data>'],
+            kept: [],
         });
         const pad = '雨一直下个不停。'.repeat(40);
         const engine = C.createEngine({
