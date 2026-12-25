@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.10';
+    const VERSION = '1.8.11';
 
     // ============================================
     // 默认配置
@@ -445,7 +445,8 @@ P段号 |  | ++新段落          在该段之后另起一段
     }
 
     // 正文里常见的排版标签，不算「别的标签」
-    const INLINE_TAGS = new Set(['b', 'i', 'u', 's', 'em', 'strong', 'span', 'font', 'ruby', 'rt', 'rp', 'sup', 'sub', 'small', 'big', 'center', 'p', 'br', 'mark', 'q']);
+    // 也包括 HTML 的块标签：AI 在正文中间写的 <details> 折叠块（心理特写之类）、<div>、<blockquote> 是正文排版，留在原位置，不当成别的标签挪走
+    const INLINE_TAGS = new Set(['b', 'i', 'u', 's', 'em', 'strong', 'span', 'font', 'ruby', 'rt', 'rp', 'sup', 'sub', 'small', 'big', 'center', 'p', 'br', 'mark', 'q', 'details', 'summary', 'div', 'blockquote', 'section', 'article', 'aside', 'figure', 'figcaption', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'pre', 'code', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'a', 'img', 'hr', 'del', 'ins', 'kbd', 'abbr', 'cite']);
     // 插件自己的协议标签：夹在正文里的直接丢掉（表格由程序按 <表格> 生成 tableEdit，留着会重复插入）
     const PROTOCOL_TAGS = new Set(['bt', '色情', '摘要', '补丁', '改写判定', '称呼', '世界书', '表格', '新术语', '主角', '大总结', '改写正文', '正文', 'tableedit', '上一层结尾', '原文']);
 
