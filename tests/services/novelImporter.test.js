@@ -1477,6 +1477,13 @@ describe('运行引擎', () => {
         expect(plain.engine.renderFloors()[0].mes).not.toContain('Plotline');
     });
 
+    it('正文中间的 <details> 折叠块（心理特写）留在原位置，不挪到正文后面', () => {
+        const d = '<details><summary style="color:#FFB6C1">[诺艾尔]{心理特写}</summary>\n……心跳声却比什么时候都响。\n</details>';
+        const r = C.splitBodyBlocks(`第一段。\n${d}\n第二段。\n<Calc>\nx\n</Calc>`, '正文', ['TimeFormat']);
+        expect(r.body).toBe(`第一段。\n${d}\n第二段。\n`);
+        expect(r.extras).toEqual(['<Calc>\nx\n</Calc>']);
+    });
+
     it('TimeFormat 夹在正文中间时留在原位置，只有正文最前面那块放到正文前面', async () => {
         const { engine } = makeEngine((layer, last) => (/你是小说修改助手/.test(last) ? '<修改>\n[E2] 后面插入：<TimeFormat>\n『第二天 早上』\n</TimeFormat>\n</修改>' : normal(layer)), { floorTagsBefore: 'TimeFormat' });
         await engine.run();
