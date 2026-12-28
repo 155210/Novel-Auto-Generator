@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.11';
+    const VERSION = '1.8.12';
 
     // ============================================
     // 默认配置
@@ -3362,6 +3362,177 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             swipe_info: [],
         }));
         return [header, ...msgs];
+    }
+
+    // ============================================
+    // 接续导入：新版小说层 + 旧聊天里玩出来的层
+    // ============================================
+
+    const isNovelFloor = (m) => !!(m && m.extra && m.extra.novel_importer);
+    // 旧聊天头里这些是按楼层算的、和接回有关的数据，由记忆表格 v2 的接回按楼号偏移后重新写，不原样搬
+    // integrity、chat_id_hash、main_chat 是酒馆认聊天身份和存档点用的，新聊天不能和旧聊天共用
+    const RESUME_DROP_META = ['memory_enhancement_v2_summary', 'memory_enhancement_v2_summary_undo', 'memory_enhancement_v2_branch_merge', 'memory_enhancement_v2_maps', 'memory_enhancement_v2_character_card', 'integrity', 'chat_id_hash', 'main_chat'];
+
+    /**
+     * 认出旧聊天里小说部分和玩出来的部分：最后一条带小说层标记的楼层之后就是玩出来的。
+     * @param {Array} oldChat 旧聊天文件（第一行是聊天头）
+     * @returns {{ ok: boolean, reason?: string, lastNovel: number, novelCount: number, played: Array, strays: number }}
+     *   lastNovel 是旧聊天里小说最后一层的楼号（从 0 数，不算聊天头）；strays 是夹在小说层中间、没有标记的楼层数（接续时会丢掉）
+     */
+    function splitResumeChat(oldChat) {
+        const arr = Array.isArray(oldChat) ? oldChat : [];
+        const hasHead = arr.length && arr[0] && !('mes' in arr[0]);
+        const msgs = hasHead ? arr.slice(1) : arr.slice();
+        let last = -1;
+        msgs.forEach((m, i) => {
+            if (isNovelFloor(m)) last = i;
+        });
+        if (last < 0) return { ok: false, reason: '旧聊天里没认出小说层（不是本插件导入的聊天，或者是很老的版本导入的）', lastNovel: -1, novelCount: 0, played: [], strays: 0 };
+        const head = msgs.slice(0, last + 1);
+        const novelCount = head.filter(isNovelFloor).length;
+        const played = msgs.slice(last + 1);
+        if (!played.some((m) => m && typeof m.mes === 'string')) return { ok: false, reason: '旧聊天在小说最后一层之后没有玩出来的楼层，直接正常导入就行', lastNovel: last, novelCount, played: [], strays: 0 };
+        return { ok: true, lastNovel: last, novelCount, played, strays: head.length - novelCount };
+    }
+
+    /**
+     * 拼接续导入的新聊天：聊天头沿用旧聊天的（作者注释、变量、记忆表格的表格定义都在里面），
+     * 新版小说层在前，旧聊天里玩出来的楼层原样接在后面。
+     * 表格快照不在这里动：玩出来的层还带着旧表格，交给记忆表格 v2 的「剧情接回」逐层重放。
+     * @param {Array} newChat buildChatArray 的结果（可以已经搬过插图）
+     * @param {Array} oldChat 旧聊天文件
+     * @returns {{ ok, reason?, chat, sourceStart, mergedStart, count, novelCount, oldNovelCount, strays }}
+     *   sourceStart：玩出来的第一层在旧聊天里的楼号；mergedStart：它在新聊天里的楼号；楼号都从 0 数、不算聊天头
+     */
+    function buildResumeChat(newChat, oldChat) {
+        const split = splitResumeChat(oldChat);
+        if (!split.ok) return { ok: false, reason: split.reason };
+        const head = newChat[0] || {};
+        const floors = newChat.slice(1);
+        const oldHead = oldChat[0] && !('mes' in oldChat[0]) ? oldChat[0] : {};
+        const meta = JSON.parse(JSON.stringify(oldHead.chat_metadata || {}));
+        for (const k of RESUME_DROP_META) delete meta[k];
+        // 新聊天头里已经有的（搬过来的资料卡头像、备注等）优先
+        Object.assign(meta, JSON.parse(JSON.stringify(head.chat_metadata || {})));
+        const played = JSON.parse(JSON.stringify(split.played));
+        const chat = [{ ...head, chat_metadata: meta }, ...floors, ...played];
+        return {
+            ok: true,
+            chat,
+            sourceStart: split.lastNovel + 1,
+            mergedStart: floors.length,
+            count: played.length,
+            novelCount: floors.length,
+            oldNovelCount: split.novelCount,
+            strays: split.strays,
+        };
+    }
+
+    // ---------- 世界书：读酒馆里现有的那本再合并
+
+    function wbEntryPrint(e) {
+        const s = JSON.stringify([String((e && e.content) || ''), (e && e.key) || [], !!(e && e.constant), !!(e && e.disable)]);
+        let h = 0;
+        for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
+        return `${s.length}:${(h >>> 0).toString(36)}`;
+    }
+
+    /** 导出时记一份每条的指纹（按条目名），下次接续时用来判断酒馆里的条目有没有被手改过 */
+    function worldbookPrints(stWorldbook) {
+        const out = {};
+        const seen = new Set();
+        for (const e of Object.values((stWorldbook && stWorldbook.entries) || {})) {
+            if (!e || !e.comment) continue;
+            // 重名的条目分不清谁是谁，记成空串：接续时一律用新版，不当成手改过
+            out[e.comment] = seen.has(e.comment) ? '' : wbEntryPrint(e);
+            seen.add(e.comment);
+        }
+        return out;
+    }
+
+    /**
+     * 新导出的世界书和酒馆里现有的同名世界书合并。
+     * - 新版有、酒馆也有：默认用新版；以前记过指纹、酒馆里的被手改过时：新版没变就留酒馆的，新版也变了算冲突（keepLive 决定）
+     * - 只有酒馆里有：以前导出过的（指纹里有，或者没有指纹时条目名的分类是本书的分类）当成本书删掉的条目，不留；其他的是玩的时候加的，保留
+     * @param {object} next 新导出的 {entries}
+     * @param {object} liveEntries 酒馆里现有的 entries（{uid: entry}）
+     * @param {object} opts { prints: 上次导出的指纹, categories: 本书的分类名, keepLive: Set(冲突时留酒馆版的条目名), keepUnsure: 没有指纹时分类像本书的也保留 }
+     * @returns {{ worldbook, kept: string[], conflicts: string[], keptEdited: string[], dropped: string[], unsure: string[] }}
+     *   unsure：没有指纹、只凭分类名判成「本书删掉的」的条目（可能是玩的时候按同样格式加的），keepUnsure 时保留
+     */
+    function mergeResumeWorldbook(next, liveEntries, opts = {}) {
+        const prints = opts.prints && Object.keys(opts.prints).length ? opts.prints : null;
+        const cats = new Set(opts.categories || []);
+        const keepLive = opts.keepLive || new Set();
+        const entries = {};
+        const byName = new Map();
+        const dup = new Set();
+        let uid = 0;
+        for (const e of Object.values((next && next.entries) || {})) {
+            const copy = { ...e, uid };
+            entries[uid] = copy;
+            if (copy.comment) {
+                if (byName.has(copy.comment)) dup.add(copy.comment);
+                byName.set(copy.comment, copy);
+            }
+            uid++;
+        }
+        const usedLive = new Set();
+        const kept = [];
+        const conflicts = [];
+        const keptEdited = [];
+        const dropped = [];
+        const unsure = [];
+        const ours = (name) => (prints ? Object.prototype.hasOwnProperty.call(prints, name) : cats.has(String(name).split(' - ')[0]));
+        for (const live of Object.values(liveEntries || {})) {
+            if (!live) continue;
+            const name = live.comment || '';
+            const mine = name ? byName.get(name) : null;
+            if (mine) {
+                // 重名的、酒馆里同名出现第二次的：分不清对应哪条，用新版
+                if (dup.has(name) || usedLive.has(name)) continue;
+                usedLive.add(name);
+                // 有指纹、但上次导出时没有这条：是玩的时候加的，碰巧和小说这次新加的同名。内容不一样就当冲突问
+                if (prints && !Object.prototype.hasOwnProperty.call(prints, name)) {
+                    if (wbEntryPrint(live) === wbEntryPrint(mine)) continue;
+                    conflicts.push(name);
+                    if (keepLive.has(name)) {
+                        entries[mine.uid] = { ...live, uid: mine.uid };
+                        keptEdited.push(name);
+                    }
+                    continue;
+                }
+                if (!prints || !prints[name]) continue;
+                const editedInTavern = wbEntryPrint(live) !== prints[name];
+                // 和新版一样（比如上次导入存了世界书但没走完、指纹没记上）：不算手改
+                if (!editedInTavern || wbEntryPrint(live) === wbEntryPrint(mine)) continue;
+                const changedHere = wbEntryPrint(mine) !== prints[name];
+                if (changedHere) {
+                    conflicts.push(name);
+                    if (!keepLive.has(name)) continue;
+                }
+                entries[mine.uid] = { ...live, uid: mine.uid };
+                keptEdited.push(name);
+                continue;
+            }
+            if (name && ours(name)) {
+                if (!prints) {
+                    unsure.push(name);
+                    if (opts.keepUnsure) {
+                        entries[uid] = { ...live, uid };
+                        kept.push(name);
+                        uid++;
+                        continue;
+                    }
+                }
+                dropped.push(name);
+                continue;
+            }
+            entries[uid] = { ...live, uid };
+            kept.push(name || `（没有名字的条目 ${live.uid}）`);
+            uid++;
+        }
+        return { worldbook: { ...(next || {}), entries }, kept, conflicts, keptEdited, dropped, unsure };
     }
 
     // ============================================
@@ -7155,6 +7326,10 @@ ${shown.map((x, k) => `${k + 1}. 【${x.dn}】\n现有关键词：${x.dk.join('�
         renderTableEdit,
         buildFloorText,
         buildChatArray,
+        splitResumeChat,
+        buildResumeChat,
+        worldbookPrints,
+        mergeResumeWorldbook,
         chatToJsonl,
         bbiHash,
         carryBbiImages,
