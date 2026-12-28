@@ -2543,6 +2543,12 @@ onmessage = async (e) => {
         log(`玩出来的楼层逐层接上了表格：重放 ${st.floors || 0} 层，执行 ${st.commands || 0} 条填表指令${st.remapped ? `，${st.remapped} 条按内容改了行号` : ''}${m.patched ? `，补上 ${m.patched} 处不是填表指令做的改动（分步填表、大总结、手动改的）` : ''}`);
         const notApplied = m.notApplied || [];
         const notOn = m.notOn || [];
+        const lost = m.lost || [];
+        if (lost.length) {
+            log(`${lost.length} 处旧聊天表格里的变化，在新表格里认不出对应哪一行，请看一眼表格对不对（填表指令本身没有跳过）：`);
+            lost.slice(0, 30).forEach((t) => log(`　${t}`));
+            if (lost.length > 30) log(`　…另外 ${lost.length - 30} 处`);
+        }
         if (notApplied.length) {
             log(`⚠️ ${notApplied.length} 处旧聊天里不是填表指令做的改动要补，但新表格里没找到位置，没补上：`);
             notApplied.slice(0, 30).forEach((t) => log(`　${t}`));
