@@ -130,7 +130,7 @@ function setupBridge({ withAutoReplay = true, v2 = true } = {}) {
         api.branchMerge.autoReplay = async () => {
             calls.push({ autoReplay: true });
             meta.memory_enhancement_v2_branch_merge.status = 'done';
-            return { stats: { floors: 2, commands: 3, remapped: 1 }, skipped: [{ floor: 5, sheet: '角色', text: 'updateRow(0, 9) 找不到' }], patches: [] };
+            return { stats: { floors: 2, commands: 3, remapped: 1 }, skipped: [{ floor: 5, sheet: '角色', kind: 'skip', text: 'updateRow(0, 9) 找不到' }, { floor: 6, sheet: '关系', kind: 'info', text: '认不出' }], patches: [] };
         };
     if (v2) globalThis.stMemoryEnhancementV2 = api;
     else globalThis.stMemoryEnhancement = { ext_getAllTables: () => [] };
@@ -165,6 +165,7 @@ describe('接续导入：表格', () => {
         expect(r.tables.ok).toBe(true);
         expect(calls).toEqual([{ autoReplay: true }]);
         expect(r.merge.skipped).toEqual(['第 5 层「角色」updateRow(0, 9) 找不到']);
+        expect(r.merge.lost).toEqual(['第 6 层「关系」认不出']);
         expect(steps).toEqual(['把玩出来的楼层逐层接上表格']);
         expect(ST.resumePending()).toBe(null);
         expect(ctx.chatMetadata.memory_enhancement_v2_branch_merge.status).toBe('done');

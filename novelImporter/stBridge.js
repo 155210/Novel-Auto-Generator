@@ -527,6 +527,8 @@
                 // 清掉插件的去重标记（原版和 v2 的都清），确保这一层会被重新执行
                 delete chat[i].tableEditMatches;
                 delete chat[i][profile.matches];
+                // 最后一层前让插件把上一次的画面画完：它正在画时会丢掉新的刷新，表格页就停在旧的样子（要切换角色卡才正常）
+                if (i === total - 1) await sleep(0);
                 await c.eventSource.emit(c.eventTypes.MESSAGE_EDITED, i);
                 if (opts.onProgress) opts.onProgress(i + 1, total);
                 if (i % 20 === 19) await sleep(0);
@@ -822,7 +824,9 @@
         const patches = r.patches || [];
         return {
             stats: r.stats || {},
-            skipped: (r.skipped || []).map(line),
+            // v2.51 把「认不出是哪一行的改动」（kind: info）也放在 skipped 里，那些不是跳过的指令，分开报
+            skipped: (r.skipped || []).filter((x) => x.kind !== 'info').map(line),
+            lost: [...(r.lost || []), ...(r.skipped || []).filter((x) => x.kind === 'info')].map(line),
             patched: patches.filter((x) => x.applied).length,
             // 按默认要补但没找到位置的；默认不补的（AI 指令在新表格上结果不同的地方）
             notApplied: patches.filter((x) => x.on && !x.applied).map(line),
