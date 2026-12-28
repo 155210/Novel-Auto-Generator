@@ -2373,8 +2373,16 @@ onmessage = async (e) => {
             box.textContent = text;
             box.hidden = false;
         };
+        // 接续导入：新版小说层 + 旧聊天里玩出来的楼层；世界书和酒馆里现有的合并
+        let resume = null;
+        if ($('nim-carry-resume')?.checked) {
+            if (!Carry.source) return toast('接续导入要先在「从旧聊天搬东西」里选旧聊天并读取', 'warning');
+            const sp = C.splitResumeChat(Carry.source);
+            if (!sp.ok) return toast(`没法接续导入：${sp.reason}`, 'warning');
+            resume = true;
+        }
         // 存世界书是同名覆盖。酒馆里已经有这个名字的世界书、又不是这本小说上次导入的那本：先问清楚，
-        // 不然玩家自己建的同名世界书会被整本换掉，找不回来
+        // 不然玩家自己建的同名世界书会被整本换掉，找不回来（接续导入是合并，但也会按本书的条目去替换、删除，照样要问）
         if (State.meta.importedWorld !== out.worldName && typeof ST.listWorldbookNames === 'function') {
             btn.disabled = true;
             let names = null;
@@ -2386,7 +2394,7 @@ onmessage = async (e) => {
                 btn.disabled = false;
             }
             if (names && names.includes(out.worldName)) {
-                if (!ask(`酒馆里已经有一本叫「${out.worldName}」的世界书，继续导入会把它整本换成这本小说的，原来的内容找不回来。\n\n它就是这本小说以前导入的，点「确定」；是别的世界书，点「取消」，把上面的「世界书名」改一下再导入。`)) {
+                if (!ask(resume ? `酒馆里已经有一本叫「${out.worldName}」的世界书，接续导入会把这本小说的条目合并进去（同名条目换成小说这边的）。\n\n它就是这本小说以前导入的，点「确定」；是别的世界书，点「取消」，把上面的「世界书名」改一下再导入。` : `酒馆里已经有一本叫「${out.worldName}」的世界书，继续导入会把它整本换成这本小说的，原来的内容找不回来。\n\n它就是这本小说以前导入的，点「确定」；是别的世界书，点「取消」，把上面的「世界书名」改一下再导入。`)) {
                     log(`没有导入：酒馆里已有同名世界书「${out.worldName}」，先改世界书名`);
                     return;
                 }
@@ -2403,15 +2411,34 @@ onmessage = async (e) => {
         State.stopped = false;
         showResult('', '正在导入，请稍等…');
         try {
+            // 读取预览之后在酒馆里又玩了几楼：接续导入时重新读一遍旧聊天（插图也按最新的搬）
+            if (resume && Carry.from) {
+                try {
+                    Carry.source = await ST.getChat(Carry.from.avatar, Carry.from.charName, Carry.from.name);
+                } catch (e) {
+                    throw new Error(`重新读取旧聊天「${Carry.label}」失败：${e.message}`);
+                }
+            }
+            let chatArray = applyCarry(await attachImages(out.chat, out.cardName, true));
+            let worldbook = out.worldbook;
+            if (resume) {
+                const rc = C.buildResumeChat(chatArray, Carry.source);
+                if (!rc.ok) throw new Error(`没法接续导入：${rc.reason}`);
+                chatArray = rc.chat;
+                resume = { oldChat: Carry.source, sourceStart: rc.sourceStart, mergedStart: rc.mergedStart, count: rc.count, chatName: Carry.label };
+                log(`接续导入：新版 ${rc.novelCount} 层小说（旧聊天里是 ${rc.oldNovelCount} 层），后面接上旧聊天玩出来的 ${rc.count} 楼${rc.strays ? `；旧聊天小说层中间的 ${rc.strays} 楼不是小说层，没带上` : ''}`);
+                worldbook = await mergeWorldForResume(out);
+            }
             const res = await ST.importAll({
                 cardName: out.cardName,
                 worldName: out.worldName,
-                worldbook: out.worldbook,
+                worldbook,
+                resume,
                 description: State.meta.description,
                 scenario: State.meta.scenario,
                 avatar: State.meta.avatar,
                 avatarImage: State.meta.avatarImage && State.meta.avatarDirty !== false ? await (await fetch(State.meta.avatarImage)).blob() : null,
-                chatArray: applyCarry(await attachImages(out.chat, out.cardName, true)),
+                chatArray,
                 expectedTables: State.settings.tablesEnabled && State.tableTemplate ? out.tables : null,
                 onStep: (s) => {
                     log(`导入：${s}`);
@@ -2423,6 +2450,8 @@ onmessage = async (e) => {
                 },
                 onWorld: (name) => {
                     State.meta.importedWorld = name;
+                    // 世界书一存好就记下本书这次导出的每条的样子（只记小说这边的），下次接续导入时才分得清哪些条目是在酒馆里手改过的
+                    State.meta.worldPrints = C.worldbookPrints(out.worldbook);
                     saveProgress();
                 },
                 onProgress: (i, n) => setStatus(`重建表格 ${i}/${n}`),
@@ -2431,6 +2460,8 @@ onmessage = async (e) => {
             });
             State.meta.avatar = res.avatar;
             if (res.avatarSet) State.meta.avatarDirty = false;
+            (res.resume ? res.resume.notes : []).forEach((n) => log(`接续导入：${n}`));
+            if (res.merge) logResumeMerge(res.merge);
             State.meta.lastImport = { at: Date.now(), layers: out.floors.length, tables: res.tableError ? 'error' : res.tables ? (res.tables.ok ? 'ok' : 'diff') : 'none' };
             saveProgress();
             log(`已导入：角色卡 ${res.avatar}，聊天 ${res.fileName}`);
@@ -2451,7 +2482,8 @@ onmessage = async (e) => {
             }
             toast('导入完成', 'success');
             const tableNote = res.tables ? (res.tables.ok ? '，记忆表格核对通过' : '，⚠️ 记忆表格和预期不一致（详情见日志）') : '';
-            showResult(res.tables && !res.tables.ok ? 'warn' : 'ok', `✅ ${new Date().toLocaleTimeString()} 导入完成：角色卡「${out.cardName}」、世界书「${out.worldName}」、${out.floors.length} 层楼层${tableNote}。酒馆里已经打开这张卡的聊天`);
+            const resumeNote = resume ? `，后面接上了旧聊天玩出来的 ${resume.count} 楼${res.merge && res.merge.skipped.length + (res.merge.notApplied || []).length ? `（表格有 ${res.merge.skipped.length + (res.merge.notApplied || []).length} 处没对上，见日志）` : ''}` : '';
+            showResult(res.tables && !res.tables.ok ? 'warn' : 'ok', `✅ ${new Date().toLocaleTimeString()} 导入完成：角色卡「${out.cardName}」、世界书「${out.worldName}」、${out.floors.length} 层楼层${resumeNote}${tableNote}。酒馆里已经打开这张卡的聊天`);
         } catch (e) {
             log(`导入失败：${e.message}`);
             toast(`导入失败：${e.message}`, 'error');
@@ -2472,10 +2504,90 @@ onmessage = async (e) => {
         log(`重建表格用的是${m.label}${m.paused.length ? `；${m.paused.join('、')}也开着，重建期间临时关掉，结束后恢复` : ''}`);
     }
 
+    /** 接续导入：读酒馆里现有的同名世界书，和新导出的合并；新版和酒馆里都改过的条目问一次用哪版 */
+    async function mergeWorldForResume(out) {
+        let live = {};
+        try {
+            const names = typeof ST.listWorldbookNames === 'function' ? await ST.listWorldbookNames() : null;
+            if (!names || names.includes(out.worldName)) {
+                const got = typeof ST.loadWorldbookEntriesStrict === 'function' ? await ST.loadWorldbookEntriesStrict(out.worldName) : await ST.loadWorldbookEntries(out.worldName);
+                // 名单里有这本却没读到：当成空的合并会把整本盖掉，宁可不导入
+                if (got === null && names) throw new Error('酒馆没返回内容');
+                live = got || {};
+            }
+        } catch (e) {
+            throw new Error(`读不到酒馆里的世界书「${out.worldName}」，为了不盖掉你玩的时候加的条目，先不导入：${e.message}`);
+        }
+        const categories = [...new Set(Object.values(out.worldbook.entries || {}).map((e) => String(e.comment || '').split(' - ')[0]).filter(Boolean))];
+        const opts = { prints: State.meta.worldPrints, categories };
+        let m = C.mergeResumeWorldbook(out.worldbook, live, opts);
+        if (m.conflicts.length) {
+            const list = m.conflicts.slice(0, 15).join('、') + (m.conflicts.length > 15 ? ` 等 ${m.conflicts.length} 条` : '');
+            if (!ask(`这些世界书条目酒馆里的和小说这边的都改过（或者是你玩的时候加的、和小说新加的条目同名）：\n${list}\n\n点「确定」用小说这边的新版，点「取消」保留酒馆里你改的。`)) {
+                m = C.mergeResumeWorldbook(out.worldbook, live, { ...opts, keepLive: new Set(m.conflicts) });
+            }
+        }
+        if (m.unsure.length) {
+            const list = m.unsure.slice(0, 15).join('、') + (m.unsure.length > 15 ? ` 等 ${m.unsure.length} 条` : '');
+            if (!ask(`酒馆的世界书里有这些条目，小说这边现在没有：\n${list}\n\n这是第一次接续导入，分不清它们是这本小说以前导出、后来在小说里删掉的，还是你玩的时候按同样格式加的。\n点「确定」去掉它们，点「取消」全部保留。`)) {
+                m = C.mergeResumeWorldbook(out.worldbook, live, { ...opts, keepUnsure: true, keepLive: new Set(m.conflicts.filter((n) => m.keptEdited.includes(n))) });
+            }
+        }
+        const prints = State.meta.worldPrints && Object.keys(State.meta.worldPrints).length;
+        log(`接续导入的世界书：${Object.keys(m.worldbook.entries).length} 条${m.kept.length ? `；保留酒馆里多出来的 ${m.kept.length} 条（${m.kept.slice(0, 10).join('、')}${m.kept.length > 10 ? ' 等' : ''}）` : ''}${m.keptEdited.length ? `；${m.keptEdited.length} 条用酒馆里你改过的` : ''}${m.dropped.length ? `；小说这边已经没有的 ${m.dropped.length} 条去掉了（${m.dropped.slice(0, 10).join('、')}${m.dropped.length > 10 ? ' 等' : ''}）` : ''}${prints ? '' : '。这是第一次接续：以前没记下导出时的样子，分不出哪些条目在酒馆里手改过，同名条目一律用小说这边的新版'}`);
+        return m.worldbook;
+    }
+
+    function logResumeMerge(m) {
+        const st = m.stats || {};
+        log(`玩出来的楼层逐层接上了表格：重放 ${st.floors || 0} 层，执行 ${st.commands || 0} 条填表指令${st.remapped ? `，${st.remapped} 条按内容改了行号` : ''}${m.patched ? `，补上 ${m.patched} 处不是填表指令做的改动（分步填表、大总结、手动改的）` : ''}`);
+        const notApplied = m.notApplied || [];
+        const notOn = m.notOn || [];
+        if (notApplied.length) {
+            log(`⚠️ ${notApplied.length} 处旧聊天里不是填表指令做的改动要补，但新表格里没找到位置，没补上：`);
+            notApplied.slice(0, 30).forEach((t) => log(`　${t}`));
+        }
+        if (notOn.length) {
+            log(`${notOn.length} 处旧聊天表格里的变化默认没补（这层 AI 的填表指令在新表格上做出来的结果和旧聊天不同，以重放结果为准）：`);
+            notOn.slice(0, 30).forEach((t) => log(`　${t}`));
+        }
+        if (m.skipped.length) {
+            log(`⚠️ ${m.skipped.length} 条填表指令在新表格里找不到对应的行，跳过了：`);
+            m.skipped.slice(0, 50).forEach((t) => log(`　${t}`));
+            if (m.skipped.length > 50) log(`　…另外 ${m.skipped.length - 50} 条`);
+        }
+        if (m.skipped.length || notApplied.length) toast(`表格接上了，有 ${m.skipped.length + notApplied.length} 处没对上（见日志）`, 'warning');
+    }
+
     async function rebuildOnly() {
         if (!tavernFree('重建表格')) return;
         try {
             const out = buildOutputs();
+            if (typeof ST.resumePending === 'function' && ST.resumePending()) {
+                log('当前聊天是接续导入的：先重建小说层的表格，再把玩出来的楼层逐层接上...');
+                const r = await ST.rebuildResumeTables(out.tables, { onProgress: (i, n) => setStatus(`重建表格 ${i}/${n}`), onMode: logMemoryMode });
+                log(r.tables.ok ? '小说部分的记忆表格核对通过' : `⚠️ 小说部分不一致：${r.tables.diffs.map((d) => `${d.table}：${d.reason}`).join('；')}`);
+                logResumeMerge(r.merge);
+                return;
+            }
+            const info = typeof ST.resumeInfo === 'function' ? ST.resumeInfo() : null;
+            if (info && ((typeof ST.resumeDone === 'function' && ST.resumeDone()) || info.mode === 'v2')) {
+                log('当前聊天是接续导入的，玩出来的楼层的表格已经交给记忆表格 v2 处理过了：再从头重建会把它们按原来的行号重跑一遍，补上的改动和改过的行号都会丢，所以没重建。要重来，请回到小说重新接续导入（选原来那个旧聊天）');
+                toast('这个聊天是接续导入的，没重建（原因见日志）', 'warning');
+                return;
+            }
+            if (info && info.mode === 'none') {
+                log('当前聊天是接续导入的，导入时没建表格，玩出来的楼层还是旧聊天的表格：直接重建会把它们按原来的行号重跑、盖掉旧表格，所以没重建。要表格，请打开表格设置后回到小说重新接续导入（选原来那个旧聊天）');
+                toast('这个聊天是接续导入的，没重建（原因见日志）', 'warning');
+                return;
+            }
+            if (info && info.mode === 'replay') {
+                if (!ask('当前聊天是接续导入的（表格是从头重放的）：会先重建小说层并核对，再按原来的行号重放玩出来的楼层的填表指令，行号可能错位、分步填表的改动会丢。继续吗？')) return;
+                log('先重建小说层的表格，再从头重放玩出来的楼层...');
+                const r = await ST.rebuildReplayTables(out.tables, info.mergedStart, { onProgress: (i, n) => setStatus(`重建表格 ${i}/${n}`), onMode: logMemoryMode });
+                log(r.ok ? '小说部分的记忆表格核对通过' : `⚠️ 小说部分不一致：${r.diffs.map((d) => `${d.table}：${d.reason}`).join('；')}`);
+                return;
+            }
             log('开始在当前聊天重建表格...');
             const r = await ST.rebuildTables({ expected: out.tables, onProgress: (i, n) => setStatus(`重建表格 ${i}/${n}`), onMode: logMemoryMode });
             log(r.ok ? '记忆表格核对通过' : `⚠️ 不一致：${r.diffs.map((d) => `${d.table}：${d.reason}`).join('；')}`);
@@ -2511,6 +2623,7 @@ onmessage = async (e) => {
             return toast(e.message, 'warning');
         }
         const n = out.cardName;
+        if ((kind === 'chat' || kind === 'world') && $('nim-carry-resume')?.checked) log('注意：下载的是普通版本，不带旧聊天里玩出来的楼层，世界书也没和酒馆里的合并；接续导入只能用「一键导入酒馆」');
         if (kind === 'chat' && out.nameNote) log(out.nameNote);
         if (kind === 'chat' && out.sumNote) log(out.sumNote);
         if (kind === 'chat') saveExport(attachImages(out.chat, n, false).then((chat) => C.chatToJsonl(applyCarry(chat))), `${n}.jsonl`, 'application/jsonl');
@@ -2708,7 +2821,7 @@ onmessage = async (e) => {
     // ============================================
 
     // manual：手动选的插图位置 {key: 放在哪段后面的原文}，换了旧聊天就清掉
-    const Carry = { source: null, label: '', listed: false, manual: {}, pickKey: '' };
+    const Carry = { source: null, label: '', listed: false, manual: {}, pickKey: '', from: null };
 
     function carryInfo(text) {
         const el = $('nim-carry-info');
@@ -2761,6 +2874,8 @@ onmessage = async (e) => {
             const cardNote = st.cardAvatars || st.cardNotes ? `记忆表格 v2 资料卡的 ${st.cardAvatars} 个人物头像${st.cardNotes ? `、${st.cardNotes} 项置顶/标签/备注` : ''}也会搬过去。` : '';
             carryInfo((st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.manual ? `（${st.manual} 个是你手动选的）` : ''}${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图。`) + cardNote);
             Carry.lastStats = st;
+            const sp = C.splitResumeChat(Carry.source);
+            if ($('nim-carry-resume')?.checked) carryInfo(`${$('nim-carry-info').textContent} 接续导入：${sp.ok ? `旧聊天里认出 ${sp.novelCount} 层小说，后面玩出来的 ${sp.played.length} 楼会接在新版 ${out.floors.length} 层后面${sp.strays ? `；夹在小说层中间的 ${sp.strays} 楼（不是小说层）会丢掉` : ''}。` : sp.reason}`);
             const vb = $('nim-carry-view');
             if (vb) {
                 vb.hidden = !(st.approx || st.dropped);
@@ -2849,12 +2964,14 @@ onmessage = async (e) => {
         carryInfo('读取中…');
         try {
             Carry.source = await ST.getChat(avatar, ch ? ch.name : '', name);
+            Carry.from = { avatar, charName: ch ? ch.name : '', name };
             Carry.manual = {};
             Carry.pickKey = '';
             Carry.label = name;
             previewCarry();
         } catch (e) {
             Carry.source = null;
+            Carry.from = null;
             carryInfo(`读取失败：${e.message}`);
         }
     }
@@ -2864,6 +2981,7 @@ onmessage = async (e) => {
             const arr = C.parseChatJsonl(await readFileText(file));
             if (!arr.length) throw new Error('文件里没有聊天');
             Carry.source = arr;
+            Carry.from = null;
             Carry.manual = {};
             Carry.pickKey = '';
             Carry.label = file.name;
@@ -9391,12 +9509,13 @@ onmessage = async (e) => {
       <div class="nim-card static" id="nim-exp-desc"><div class="nim-card-body">
         <div class="nim-field"><label>角色卡简介 <button id="nim-gen-desc" class="nim-btn ghost xs">让 AI 写</button></label><textarea id="nim-card-desc" class="nim-input nim-textarea" rows="5"></textarea></div>
       </div></div>
-      <details class="nim-card nim-carry-card" id="nim-carry"><summary><div class="nim-card-head"><div class="nim-card-title">把旧聊天里柏宝绘的图搬过来</div><div class="nim-card-desc" id="nim-carry-badge">没开。改了剧情重新导入时用</div></div><span class="nim-chev"></span></summary>
+      <details class="nim-card nim-carry-card" id="nim-carry"><summary><div class="nim-card-head"><div class="nim-card-title">从旧聊天搬东西（插图、玩出来的楼层）</div><div class="nim-card-desc" id="nim-carry-badge">没开。改了剧情重新导入时用</div></div><span class="nim-chev"></span></summary>
         <div class="nim-card-body">
           <div class="nim-muted">改了剧情重新导入时，把旧聊天里柏宝绘画的图搬到新聊天（记忆表格 v2 资料卡里的人物头像、置顶、标签、备注也一起搬）：没改过的段落原样放回去，改过的段落按这一层里的大概位置放。图片文件不动，旧聊天也不动。</div>
           <div class="nim-field"><label>旧角色卡</label><select id="nim-carry-char" class="nim-input"></select></div>
           <div class="nim-field"><label>旧聊天</label><select id="nim-carry-chat" class="nim-input"></select></div>
           <label class="nim-check"><input type="checkbox" id="nim-carry-changed" checked><span class="nim-switch"></span><span>改过的段落也按大概位置搬<span class="nim-hint">不勾就只搬能对上原段落的图，改过的地方之后自己重画</span></span></label>
+          <label class="nim-check"><input type="checkbox" id="nim-carry-resume"><span class="nim-switch"></span><span>接续导入：把旧聊天里玩出来的楼层接在新版小说后面<span class="nim-hint">小说部分换成现在这版，后面你在酒馆里玩出来的楼层原样接上；表格交给记忆表格 v2 一层层接（要 v2.51 以上）；世界书和酒馆里现有的合并，玩的时候加的条目保留。旧聊天不动，写成一个新聊天</span></span></label>
           <div class="nim-row"><button id="nim-carry-load" class="nim-btn sm">读取并预览</button><label class="nim-btn sm">从文件选 .jsonl<input type="file" id="nim-carry-file" accept=".jsonl,.json" hidden></label><button id="nim-carry-clear" class="nim-btn ghost sm">不搬了</button><button id="nim-carry-view" class="nim-btn sm" hidden>看按大概位置放的</button></div>
           <div id="nim-carry-info" class="nim-muted"></div>
         </div>
@@ -10769,10 +10888,12 @@ button.nim-step:hover{background:var(--surface2);}
         $('nim-view-wb-body')?.addEventListener('click', onViewWbClick);
         $('nim-wbt').addEventListener('click', onWbtClick);
         on('nim-carry-changed', 'change', previewCarry);
+        on('nim-carry-resume', 'change', previewCarry);
         onFile('nim-carry-file', loadCarryFile);
         on('nim-carry-clear', 'click', () => {
             Carry.source = null;
             Carry.label = '';
+            Carry.from = null;
             Carry.lastStats = null;
             Carry.manual = {};
             Carry.pickKey = '';

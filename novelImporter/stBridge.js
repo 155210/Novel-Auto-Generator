@@ -392,6 +392,19 @@
     }
 
     /** 读一本世界书的条目（世界书文件里的 entries 对象） */
+    /** 和 loadWorldbookEntries 一样，但读不到时返回 null（接续导入要分清「空世界书」和「没读到」） */
+    async function loadWorldbookEntriesStrict(name) {
+        const c = ctx();
+        let data = null;
+        if (typeof c.loadWorldInfo === 'function') data = await c.loadWorldInfo(name);
+        else {
+            const resp = await fetch('/api/worldinfo/get', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ name }) });
+            if (!resp.ok) return null;
+            data = await resp.json();
+        }
+        return data && typeof data === 'object' ? data.entries || {} : null;
+    }
+
     async function loadWorldbookEntries(name) {
         const c = ctx();
         let data = null;
@@ -505,8 +518,10 @@
         if (quiet) root.console.log = root.console.info = root.console.debug = () => {};
         try {
             const chat = c.chat;
-            const total = chat.length;
-            for (let i = 0; i < total; i++) {
+            // opts.until：只重建前面这些层（接续导入时只重建小说层，玩出来的层交给记忆表格 v2 的剧情接回）
+            const total = Number.isInteger(opts.until) ? Math.min(opts.until, chat.length) : chat.length;
+            // opts.from：从这一层开始（接续导入退回从头重放时，第二遍只跑玩出来的层）
+            for (let i = Number.isInteger(opts.from) ? Math.max(0, opts.from) : 0; i < total; i++) {
                 if (opts.shouldStop && opts.shouldStop()) throw new Error('已停止');
                 if (chat[i].is_user) continue;
                 // 清掉插件的去重标记（原版和 v2 的都清），确保这一层会被重新执行
@@ -632,6 +647,189 @@
         return fixed;
     }
 
+    const RESUME_KEY = 'novel_importer_resume';
+
+    /** 聊天头里启用的表：[{ name, cols }]，按顺序（cols 不算行号列） */
+    function sheetSignature(sheets) {
+        return (Array.isArray(sheets) ? sheets : [])
+            .filter((sh) => sh && sh.enable !== false)
+            .map((sh) => ({ name: String(sh.name || ''), cols: Math.max(0, ((sh.hashSheet && sh.hashSheet[0]) || []).length - 1) }));
+    }
+
+    /** 旧聊天的表格定义和这本小说的表格模板对不对得上（表名、顺序、列数）；对不上返回原因 */
+    function sheetsMismatch(oldSheets, expected) {
+        const sig = sheetSignature(oldSheets);
+        const want = (expected || []).map((t) => ({ name: t.name, cols: ((t.data && t.data[0]) || []).length }));
+        if (sig.length !== want.length) return `旧聊天里启用了 ${sig.length} 张表，这本小说的模板是 ${want.length} 张`;
+        for (let k = 0; k < want.length; k++) {
+            if (sig[k].name !== want[k].name) return `第 ${k} 张表：旧聊天里是「${sig[k].name}」，模板里是「${want[k].name}」`;
+            if (sig[k].cols !== want[k].cols) return `「${want[k].name}」列数不一样（旧聊天 ${sig[k].cols} 列，模板 ${want[k].cols} 列）`;
+        }
+        return '';
+    }
+
+    /**
+     * 接续导入写文件前：处理玩出来的楼层上的旧表格快照。返回 mode：
+     * - 'v2'：开着记忆表格 v2.51 以上、旧聊天有 v2 的表格、和模板对得上：沿用旧聊天的表格定义（同一套 uid），
+     *   调 v2 的 branchMerge.prepare 复制格子、偏移楼号、留接回标记（标了 driver，打开时它不弹窗，等这边重建完小说层再接）
+     * - 'replay'：去掉玩出来的楼层上的快照和旧表格定义，分两遍重建：先小说层（核对），再玩出来的层的 <tableEdit>（行号可能错位，分步填表的改动会丢）
+     * - 'none'：这次不重建表格：玩出来的层保留旧表格，小说层没有表格
+     * @param {Array} chatArray 聊天文件（会被就地修改）
+     * @param {object} r { oldChat, sourceStart, mergedStart, count, chatName }
+     * @param {Array|null} expected 这本小说的表格（不重建表格时为 null）
+     */
+    function prepareResume(chatArray, r, expected) {
+        const notes = [];
+        const meta = (chatArray[0] && chatArray[0].chat_metadata) || {};
+        const msgs = chatArray.slice(1);
+        // 本插件自己的接续标记：之后在这个聊天里点「只在当前聊天重建表格」时知道怎么重建
+        const own = (mode) => {
+            meta[RESUME_KEY] = { mode, mergedStart: r.mergedStart, count: r.count };
+            return mode;
+        };
+        if (!expected) {
+            notes.push('这次不重建表格：玩出来的楼层保留旧聊天的表格，小说层没有表格');
+            delete meta.memory_enhancement_v2_branch_merge;
+            return { mode: own('none'), notes };
+        }
+        const profile = memoryProfile();
+        const api = profile && profile.id === 'v2' ? profile.api : null;
+        const keys = (api && api.storageKeys) || {};
+        const sheetsKey = keys.chatSheets || 'sheets_v2';
+        const old = Array.isArray(r.oldChat) ? r.oldChat : [];
+        const hasHead = old.length && old[0] && !('mes' in old[0]);
+        const oldMeta = (hasHead && old[0].chat_metadata) || {};
+        const oldMsgs = hasHead ? old.slice(1) : old;
+        const bm = api && api.branchMerge;
+        const fresh = !!bm && typeof bm.prepare === 'function' && typeof bm.autoReplay === 'function';
+        const oldSheets = oldMeta[sheetsKey];
+        const hasSheets = Array.isArray(oldSheets) && oldSheets.length > 0;
+        const mismatch = hasSheets ? sheetsMismatch(oldSheets, expected) : '';
+        if (fresh && hasSheets && !mismatch) {
+            const res = bm.prepare(
+                { metadata: meta, messages: msgs },
+                {
+                    sourceMetadata: oldMeta,
+                    sourceMessages: oldMsgs,
+                    branchPoint: Math.min(r.sourceStart, r.mergedStart) - 1,
+                    sourceStart: r.sourceStart,
+                    mergedStart: r.mergedStart,
+                    count: r.count,
+                    sourceChatName: r.chatName || null,
+                },
+            );
+            const marker = meta[keys.branchMerge || 'memory_enhancement_v2_branch_merge'];
+            if (res && res.ok && marker) {
+                marker.driver = 'novel-importer';
+                // 旧聊天的小说层没有表格快照（当时没建表）：重放的起点当成空表，不然会拿新小说层的表格当旧的比，删掉新行
+                if (!marker.basePrev) marker.basePrev = Object.fromEntries(oldSheets.filter((sh) => sh && sh.uid && sh.hashSheet && sh.hashSheet[0]).map((sh) => [sh.uid, [[...sh.hashSheet[0]]]]));
+                return { mode: own('v2'), notes };
+            }
+            notes.push(`记忆表格 v2 没接上旧表格（${((res && res.notes) || []).join('；') || '没有返回结果'}），改成从头重放玩出来的层的填表指令`);
+        } else if (mismatch) {
+            notes.push(`旧聊天里的表格和这本小说现在的模板对不上（${mismatch}）：玩出来的层的表格改成按现在的模板从头重放填表指令（行号可能错位）`);
+        } else if (profile && profile.id === 'v2') {
+            notes.push(!fresh ? '记忆表格 v2 版本太老（要 v2.51 以上）：玩出来的层的表格改成从头重放填表指令（行号可能错位，分步填表的改动会丢）' : '旧聊天里没有记忆表格 v2 的表格：玩出来的层的表格改成从头重放填表指令');
+        } else if (profile) {
+            notes.push(`${profile.label}不支持逐层接回：玩出来的层的表格改成从头重放填表指令（行号可能错位，分步填表的改动、大总结的楼层和资料卡记录会丢）`);
+        }
+        // 从头重放：去掉旧表格定义和玩出来的楼层上的快照、去重标记，插件按模板建表、逐层执行
+        for (const k of ['sheets', 'sheets_v2', sheetsKey, 'memory_enhancement_v2_branch_merge']) delete meta[k];
+        for (let i = r.mergedStart; i < msgs.length; i++) {
+            const m = msgs[i];
+            if (!m) continue;
+            for (const k of ['hash_sheets', 'hash_sheets_v2', 'dataTable', 'tableEditMatches', 'tableEditMatches_v2', 'two_step_links_v2', 'two_step_waiting_v2']) delete m[k];
+        }
+        return { mode: own('replay'), notes };
+    }
+
+    /** 某一层的表格（记忆表格 v2 的 branchMerge.tablesAt；读不到返回 null） */
+    function tablesAtFloor(i) {
+        const profile = memoryProfile();
+        const bm = profile && profile.api && profile.api.branchMerge;
+        if (!bm || typeof bm.tablesAt !== 'function') return null;
+        try {
+            return bm.tablesAt(i) || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /** 当前聊天是接续导入生成的、玩出来的层的表格还没接上：{ mergedStart, count } 或 null */
+    function resumePending() {
+        const profile = memoryProfile();
+        const keys = (profile && profile.api && profile.api.storageKeys) || {};
+        const meta = (ctx().chatMetadata || {})[keys.branchMerge || 'memory_enhancement_v2_branch_merge'];
+        return meta && meta.status === 'pending' && meta.driver === 'novel-importer' ? { mergedStart: meta.mergedStart, count: meta.count } : null;
+    }
+
+    /** 当前聊天是接续导入生成的：{ mode, mergedStart, count }（mode 是 v2 / replay / none）或 null */
+    function resumeInfo() {
+        const m = (ctx().chatMetadata || {})[RESUME_KEY];
+        return m && Number.isInteger(m.mergedStart) ? { mode: m.mode, mergedStart: m.mergedStart, count: m.count } : null;
+    }
+
+    /**
+     * 退回从头重放的接续聊天里重建表格：先只跑小说层，核对小说最后一层，再跑玩出来的层。
+     * 打开聊天时插件会在最新一层（玩出来的）写一份按模板建的空快照，核对前先去掉玩出来的层上的快照，第二遍会重新写
+     */
+    async function rebuildReplayTables(expected, mergedStart, opts = {}) {
+        const base = await rebuildTables({ onProgress: opts.onProgress, onMode: opts.onMode, shouldStop: opts.shouldStop, until: mergedStart });
+        const profile = memoryProfile();
+        const chat = ctx().chat || [];
+        const keys = profile && profile.id === 'v2' ? ['hash_sheets_v2', (profile.api.storageKeys || {}).pieceHash || 'hash_sheets_v2'] : ['hash_sheets'];
+        for (let i = mergedStart; i < chat.length; i++) if (chat[i]) for (const k of keys) delete chat[i][k];
+        const live = tablesAtFloor(mergedStart - 1) || readPluginTables();
+        const diffs = !expected ? [] : live ? compareTables(expected, live) : [{ table: '全部', reason: '读不到小说最后一层的表格，没法核对' }];
+        if (opts.onStep) opts.onStep('从头重放玩出来的楼层的填表指令');
+        await rebuildTables({ onProgress: opts.onProgress, onMode: opts.onMode, shouldStop: opts.shouldStop, from: mergedStart });
+        return { live: live || base.live, diffs, ok: diffs.length === 0 };
+    }
+
+    /** 当前聊天是接续导入生成的、玩出来的层的表格已经接好了 */
+    function resumeDone() {
+        const profile = memoryProfile();
+        const keys = (profile && profile.api && profile.api.storageKeys) || {};
+        const meta = (ctx().chatMetadata || {})[keys.branchMerge || 'memory_enhancement_v2_branch_merge'];
+        return !!(meta && meta.status === 'done' && meta.driver === 'novel-importer');
+    }
+
+    /**
+     * 接续导入的聊天里重建表格：只重建小说层（到 mergedStart 为止），核对小说最后一层，再让 v2 逐层接玩出来的层。
+     * @returns {{ tables: {live, diffs, ok}, merge }}
+     */
+    async function rebuildResumeTables(expected, opts = {}) {
+        const pending = resumePending();
+        if (!pending) throw new Error('当前聊天不是待接上表格的接续导入聊天');
+        const until = pending.mergedStart;
+        const base = await rebuildTables({ expected: null, until, onProgress: opts.onProgress, onMode: opts.onMode, shouldStop: opts.shouldStop });
+        // 小说层后面还有玩出来的层，核对只比小说最后一层
+        const atNovel = tablesAtFloor(until - 1);
+        const diffs = !expected ? [] : atNovel ? compareTables(expected, atNovel) : [{ table: '全部', reason: '读不到小说最后一层的表格，没法核对' }];
+        const tables = { live: atNovel || base.live, diffs, ok: diffs.length === 0 };
+        if (opts.onStep) opts.onStep('把玩出来的楼层逐层接上表格');
+        const merge = await finishResumeTables();
+        return { tables, merge };
+    }
+
+    /** 小说层重建完后：让 v2 按默认确认逐层重放玩出来的层 */
+    async function finishResumeTables() {
+        const profile = memoryProfile();
+        const bm = profile && profile.api && profile.api.branchMerge;
+        if (!bm || typeof bm.autoReplay !== 'function') throw new Error('记忆表格 v2 没有剧情接回');
+        const r = await bm.autoReplay();
+        const line = (x) => `第 ${x.floor} 层「${x.sheet}」${x.text}`;
+        const patches = r.patches || [];
+        return {
+            stats: r.stats || {},
+            skipped: (r.skipped || []).map(line),
+            patched: patches.filter((x) => x.applied).length,
+            // 按默认要补但没找到位置的；默认不补的（AI 指令在新表格上结果不同的地方）
+            notApplied: patches.filter((x) => x.on && !x.applied).map(line),
+            notOn: patches.filter((x) => !x.on).map(line),
+        };
+    }
+
     async function importAll(p) {
         const step = p.onStep || (() => {});
         if (await closeCurrentChat()) step('先关掉当前打开的聊天');
@@ -666,7 +864,10 @@
         }
         // 角色卡一建好就告诉界面记下来：后面哪一步失败了，重试时更新这张卡，不会再建一张重复的
         if (p.onCard) p.onCard(avatar);
-        const fileName = p.chatFileName || `${p.cardName} - 导入 ${humanDate(new Date())}`;
+        const fileName = p.chatFileName || `${p.cardName} - ${p.resume ? '接续' : '导入'} ${humanDate(new Date())}`;
+        const wantTables = p.rebuildTables !== false && p.expectedTables && p.expectedTables.length ? p.expectedTables : null;
+        const resume = p.resume ? prepareResume(p.chatArray, p.resume, wantTables) : null;
+        if (resume) resume.notes.forEach((n) => step(n));
         step('写入聊天');
         await saveChat(avatar, p.cardName, fileName, p.chatArray);
         step('打开聊天');
@@ -677,18 +878,27 @@
         if (fixed.length) step(`第 ${fixed.map((k) => '#' + k).join('、')} 楼被旧聊天的内容盖掉了，已改回来`);
         let tables = null;
         let tableError = '';
+        let merge = null;
         if (p.rebuildTables !== false && p.expectedTables && p.expectedTables.length) {
-            step('重建记忆表格');
+            step(resume && resume.mode === 'v2' ? '重建小说层的记忆表格' : '重建记忆表格');
             // 走到这里角色卡、世界书、聊天都已经写进酒馆了：表格这步出错不算整个导入失败，单独报
             try {
                 const tpl = checkTemplate(p.expectedTables);
-                if (!tpl.ok && !tpl.unknown) throw new Error('记忆表格模板对不上：' + (tpl.reason || tpl.problems.join('；')));
-                tables = await rebuildTables({ expected: p.expectedTables, onProgress: p.onProgress, onMode: p.onMode, shouldStop: p.shouldStop });
+                if (!tpl.ok && !tpl.unknown) throw new Error((resume && resume.mode === 'v2' ? '旧聊天里的记忆表格和这本小说的模板对不上：' : '记忆表格模板对不上：') + (tpl.reason || tpl.problems.join('；')));
+                const opts = { onProgress: p.onProgress, onMode: p.onMode, shouldStop: p.shouldStop };
+                if (resume && resume.mode === 'v2') {
+                    const r = await rebuildResumeTables(p.expectedTables, { ...opts, onStep: step });
+                    tables = r.tables;
+                    merge = r.merge;
+                } else if (resume && resume.mode === 'replay') {
+                    tables = await rebuildReplayTables(p.expectedTables, p.resume.mergedStart, { ...opts, onStep: step });
+                } else tables = await rebuildTables({ ...opts, expected: p.expectedTables });
             } catch (e) {
                 tableError = String((e && e.message) || e);
+                if (resumePending()) tableError += '。解决后点「只在当前聊天重建表格」，会先重建小说层再接玩出来的层';
             }
         }
-        return { avatar, fileName, tables, tableError, avatarSet, avatarError };
+        return { avatar, fileName, tables, tableError, avatarSet, avatarError, resume: resume ? { mode: resume.mode, notes: resume.notes } : null, merge };
     }
 
     root.NovelImporterST = {
@@ -699,6 +909,7 @@
         saveWorldbook,
         listActiveWorldbooks,
         loadWorldbookEntries,
+        loadWorldbookEntriesStrict,
         listWorldbookNames,
         createCharacter,
         updateCharacter,
@@ -718,6 +929,12 @@
         memorySettings,
         memoryMode,
         importAll,
+        resumePending,
+        resumeDone,
+        resumeInfo,
+        rebuildReplayTables,
+        rebuildResumeTables,
+        __test: { prepareResume },
         verifyFloors,
     };
 })(typeof window !== 'undefined' ? window : globalThis);
