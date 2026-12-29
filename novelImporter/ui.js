@@ -2419,7 +2419,7 @@ onmessage = async (e) => {
                     throw new Error(`重新读取旧聊天「${Carry.label}」失败：${e.message}`);
                 }
             }
-            let chatArray = applyCarry(await attachImages(out.chat, out.cardName, true));
+            let chatArray = applyCarry(await attachImages(out.chat, out.cardName, true), resume);
             let worldbook = out.worldbook;
             if (resume) {
                 const rc = C.buildResumeChat(chatArray, Carry.source);
@@ -2632,7 +2632,7 @@ onmessage = async (e) => {
         if ((kind === 'chat' || kind === 'world') && $('nim-carry-resume')?.checked) log('注意：下载的是普通版本，不带旧聊天里玩出来的楼层，世界书也没和酒馆里的合并；接续导入只能用「一键导入酒馆」');
         if (kind === 'chat' && out.nameNote) log(out.nameNote);
         if (kind === 'chat' && out.sumNote) log(out.sumNote);
-        if (kind === 'chat') saveExport(attachImages(out.chat, n, false).then((chat) => C.chatToJsonl(applyCarry(chat))), `${n}.jsonl`, 'application/jsonl');
+        if (kind === 'chat') saveExport(attachImages(out.chat, n, false).then((chat) => C.chatToJsonl(applyCarry(chat, false))), `${n}.jsonl`, 'application/jsonl');
         else if (kind === 'world') saveExport(JSON.stringify(out.worldbook, null, 2), `${out.worldName}.json`);
         else if (kind === 'card')
             saveExport(
@@ -2875,7 +2875,7 @@ onmessage = async (e) => {
         if (!Carry.source) return;
         try {
             const out = buildOutputs();
-            const r = C.carryBbiImages(out.chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false, manual: Carry.manual });
+            const r = C.carryBbiImages(out.chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false, manual: Carry.manual, resume: !!$('nim-carry-resume')?.checked });
             const st = r.stats;
             const cardNote = st.cardAvatars || st.cardNotes ? `记忆表格 v2 资料卡的 ${st.cardAvatars} 个人物头像${st.cardNotes ? `、${st.cardNotes} 项置顶/标签/备注` : ''}也会搬过去。` : '';
             carryInfo((st.tags ? `能搬 ${st.layers} 层、${st.images} 张图（${st.tags} 个插图位）：${st.exact} 个原样放回，${st.approx} 个按大概位置放${st.manual ? `（${st.manual} 个是你手动选的）` : ''}${st.dropped ? `，${st.dropped} 个对不上不搬` : ''}。导入或下载聊天时自动带上。` : `「${Carry.label}」里没找到能对上的柏宝绘插图。`) + cardNote);
@@ -2997,9 +2997,10 @@ onmessage = async (e) => {
         }
     }
 
-    function applyCarry(chat) {
+    /** @param {boolean} resume 后面会不会把玩出来的楼层接上（下载的聊天不接，所以是 false） */
+    function applyCarry(chat, resume) {
         if (!Carry.source) return chat;
-        const r = C.carryBbiImages(chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false, manual: Carry.manual });
+        const r = C.carryBbiImages(chat, Carry.source, { changed: $('nim-carry-changed')?.checked !== false, manual: Carry.manual, resume: !!resume });
         const st = r.stats;
         if (st.charBase || st.charOps) log(`从「${Carry.label}」搬了柏宝绘的本聊天角色：${st.charBase ? '手动角色库' : ''}${st.charBase && st.charOps ? '，' : ''}${st.charOps ? `${st.charFloors} 层楼里的 ${st.charOps} 条建档/外貌变化` : ''}`);
         if (st.cardAvatars || st.cardNotes) log(`从「${Carry.label}」搬了记忆表格 v2 资料卡的 ${st.cardAvatars} 个人物头像${st.cardNotes ? `、${st.cardNotes} 项置顶/标签/备注` : ''}（按人物名对应，改了名的要重新选）`);

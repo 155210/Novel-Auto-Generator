@@ -15,7 +15,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.8.13';
+    const VERSION = '1.8.14';
 
     // ============================================
     // 默认配置
@@ -3606,7 +3606,9 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
         const allowApprox = opts.changed !== false;
         const manual = opts.manual || {};
         const isFloor = (m) => m && typeof m.mes === 'string' && !m.is_user && !m.is_system;
-        const oldFloors = (oldChat || []).filter(isFloor);
+        // 旧聊天里的小说层就算被隐藏了（/hide 会设 is_system）也要认，不然图搬不过来，还会错按楼层顺序去对玩出来的层
+        const isOldNovel = (m) => m && typeof m.mes === 'string' && !m.is_user && m.extra && m.extra.novel_importer && Number.isInteger(m.extra.novel_importer.layer);
+        const oldFloors = (oldChat || []).filter((m) => isFloor(m) || isOldNovel(m));
         const byLayer = new Map();
         for (const m of oldFloors) {
             const l = m.extra && m.extra.novel_importer ? m.extra.novel_importer.layer : undefined;
@@ -3722,7 +3724,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             if (Object.keys(srcs).length) extra.bbiPassageSources = { ...(extra.bbiPassageSources || {}), 0: { ...((extra.bbiPassageSources || {})['0'] || {}), ...srcs } };
             return { ...msg, mes, swipes: [mes], swipe_id: 0, extra };
         });
-        carryBbiCharacters(chat, oldChat, oldFloors, byLayer, useOrder, isFloor, stats);
+        carryBbiCharacters(chat, oldChat, oldFloors, byLayer, useOrder, isFloor, stats, opts.resume);
         carryCardProfile(chat, oldChat, isFloor, stats);
         return { chat, stats };
     }
@@ -3784,7 +3786,7 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
      * AI 建档和外貌变化是每层楼 extra.bbiCharChanges（{v:1, swipe, ops}）里的增量，按楼层顺序重放。
      * 新聊天没有这些，角色库就空了：基线照搬；每层的增量搬到同一层，那层没了就并到它前面最近的一层。
      */
-    function carryBbiCharacters(chat, oldChat, oldFloors, byLayer, useOrder, isFloor, stats) {
+    function carryBbiCharacters(chat, oldChat, oldFloors, byLayer, useOrder, isFloor, stats, resume) {
         stats.charFloors = 0;
         stats.charOps = 0;
         stats.charBase = false;
@@ -3799,9 +3801,14 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
         chat.forEach((m, k) => isFloor(m) && newFloors.push(k));
         if (!newFloors.length) return;
         const layerOf = (m) => (m.extra && m.extra.novel_importer ? m.extra.novel_importer.layer : undefined);
+        // 玩出来的楼层：和接续导入一个算法，小说最后一层之后的才算（夹在小说中间的不算）
+        const playedSet = new Set(useOrder ? [] : splitResumeChat(oldChat).played);
+        let seenLayer; // 走到当前旧楼层为止，最近的小说层号；夹在小说中间的楼层跟着它前面那层
         const targetOf = (old, n) => {
             if (useOrder) return newFloors[Math.min(n, newFloors.length - 1)];
-            const L = layerOf(old);
+            // 玩出来的楼层记的外貌变化发生在小说之后：放最后一层，放前面会影响整本小说的画图
+            if (playedSet.has(old)) return newFloors[newFloors.length - 1];
+            const L = seenLayer;
             let best = newFloors[0];
             for (const k of newFloors) {
                 const l = layerOf(chat[k]);
@@ -3809,14 +3816,41 @@ ${tr ? '- 翻译时直接译成新的写法，原文里的旧名字不要出现�
             }
             return best;
         };
+        // 1.8.12、1.8.13 接续导入的聊天：玩出来的楼层的变化被多放了一份在小说第一层末尾，拿这种聊天再导入时去掉那一份
+        const activeOps = (m) => {
+            const d = m && m.extra && m.extra.bbiCharChanges;
+            if (!d || d.v !== 1 || !Array.isArray(d.ops)) return [];
+            return (typeof d.swipe === 'number' ? d.swipe : 0) === (m.swipe_id || 0) ? d.ops : []; // 不是当前显示的那个 swipe 的，酒馆里本来就不生效
+        };
+        const extraAtFirst = (() => {
+            const mark = !useOrder && oldHead && oldHead.chat_metadata && oldHead.chat_metadata.novel_importer_resume;
+            if (!mark || mark.charOpsClean) return 0; // 1.8.14 起接续的聊天带 charOpsClean，没有多放的
+            const first = activeOps(oldFloors[0]).map((o) => JSON.stringify(o));
+            const played = [...playedSet].filter(isFloor).flatMap(activeOps).map((o) => JSON.stringify(o));
+            // 接续过几次就多放了几份，从末尾一份份去
+            let end = first.length;
+            for (let hit = true; hit; ) {
+                hit = false;
+                for (let len = Math.min(end, played.length); len > 0 && !hit; len--) {
+                    if (first.slice(end - len, end).every((o, i) => o === played[i])) {
+                        end -= len;
+                        hit = true;
+                    }
+                }
+            }
+            return first.length - end;
+        })();
         const acc = new Map();
         oldFloors.forEach((old, n) => {
-            const d = old.extra && old.extra.bbiCharChanges;
-            if (!d || d.v !== 1 || !Array.isArray(d.ops) || !d.ops.length) return;
-            if ((typeof d.swipe === 'number' ? d.swipe : 0) !== (old.swipe_id || 0)) return; // 不是当前显示的那个 swipe 的，酒馆里本来就不生效
+            if (Number.isInteger(layerOf(old))) seenLayer = layerOf(old);
+            const all = activeOps(old);
+            // 接续导入：玩出来的楼层会原样接在后面，变化就在它们自己身上，不用再搬一份
+            if (resume && playedSet.has(old)) return;
+            const ops = n === 0 && extraAtFirst ? all.slice(0, -extraAtFirst) : all;
+            if (!ops.length) return;
             const k = targetOf(old, n);
             if (!acc.has(k)) acc.set(k, []);
-            acc.get(k).push(...JSON.parse(JSON.stringify(d.ops)));
+            acc.get(k).push(...JSON.parse(JSON.stringify(ops)));
         });
         for (const [k, ops] of acc) {
             const m = chat[k];

@@ -686,7 +686,7 @@
         const msgs = chatArray.slice(1);
         // 本插件自己的接续标记：之后在这个聊天里点「只在当前聊天重建表格」时知道怎么重建
         const own = (mode) => {
-            meta[RESUME_KEY] = { mode, mergedStart: r.mergedStart, count: r.count };
+            meta[RESUME_KEY] = { mode, mergedStart: r.mergedStart, count: r.count, charOpsClean: 1 };
             return mode;
         };
         if (!expected) {
