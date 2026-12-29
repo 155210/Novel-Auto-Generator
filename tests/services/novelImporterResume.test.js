@@ -297,7 +297,7 @@ describe('接续导入：表格', () => {
             expect(saved.chat.slice(1).some((m) => m.hash_sheets_v2)).toBe(false);
             // 核对读的是小说最后一层（第 1 层），不是最新一层
             expect(res.tables.live[0].data[1]).toEqual(['第1层']);
-            expect(saved.chat[0].chat_metadata.novel_importer_resume).toEqual({ mode: 'replay', mergedStart: 2, count: 4 });
+            expect(saved.chat[0].chat_metadata.novel_importer_resume).toEqual({ mode: 'replay', mergedStart: 2, count: 4, charOpsClean: 1 });
         } finally {
             globalThis.fetch = oldFetch;
         }
@@ -348,5 +348,79 @@ describe('接续导入：读世界书', () => {
         } finally {
             globalThis.fetch = oldFetch;
         }
+    });
+});
+
+describe('接续导入：玩出来的楼层的柏宝绘插图和角色变化', () => {
+    const tag = '<bbi_image>林雪回头</bbi_image>';
+    const make = () => {
+        const old = oldChat();
+        old[1].extra.bbiCharChanges = { v: 1, swipe: 0, ops: [{ op: '小说里的变化' }] };
+        Object.assign(old[4], { mes: `前一段\n${tag}\n后一段`, swipe_id: 0, extra: { bbiImage: { 0: { h: [{ url: 'a.png', slotSeq: 0 }] } }, bbiCharChanges: { v: 1, swipe: 0, ops: [{ op: '玩的时候换衣服' }] } } });
+        const fresh = C.buildChatArray([{ mes: '新1', layer: 0 }, { mes: '新2', layer: 1 }], { charName: '书' });
+        return { old, fresh };
+    };
+    it('接续：图、位置、角色变化都原样留在自己的楼层，不会再放一份到小说层', () => {
+        const { old, fresh } = make();
+        const r = C.buildResumeChat(C.carryBbiImages(fresh, old, { resume: true }).chat, old);
+        expect(r.chat[4]).toEqual(old[4]);
+        expect(r.chat[1].extra.bbiCharChanges.ops).toEqual([{ op: '小说里的变化' }]);
+        expect(r.chat[2].extra.bbiCharChanges).toBe(undefined);
+    });
+    it('旧聊天是 1.8.12 接续出来的（第一层末尾多了一份）：去掉那一份，第一层自己的留着', () => {
+        const { old, fresh } = make();
+        old[0].chat_metadata.novel_importer_resume = { mode: 'v2', mergedStart: 2, count: 4 };
+        old[1].extra.bbiCharChanges.ops.push({ op: '玩的时候换衣服' });
+        old[6].extra = { bbiCharChanges: { v: 1, swipe: 0, ops: [{ op: '后来又玩的' }] } };
+        const chat = C.carryBbiImages(fresh, old, { resume: true }).chat;
+        expect(chat[1].extra.bbiCharChanges.ops).toEqual([{ op: '小说里的变化' }]);
+        expect(chat[2].extra.bbiCharChanges).toBe(undefined);
+    });
+    const ops = (...names) => ({ v: 1, swipe: 0, ops: names.map((op) => ({ op })) });
+    it('接续过两次、玩的楼层还有没显示的 swipe：多放的几份都去掉', () => {
+        const { old, fresh } = make();
+        old[0].chat_metadata.novel_importer_resume = { mode: 'v2', mergedStart: 2, count: 4 };
+        old[1].extra.bbiCharChanges = ops('自己的', '玩1', '玩1', '玩2');
+        old[4].swipe_id = 0;
+        old[4].extra.bbiCharChanges = ops('玩1');
+        old[6].extra = { bbiCharChanges: ops('玩2') };
+        old.push({ name: '书', is_user: false, mes: '没显示的', swipe_id: 0, extra: { bbiCharChanges: { ...ops('别的 swipe'), swipe: 1 } } });
+        old.splice(4, 0, { ...old[old.length - 1] });
+        const chat = C.carryBbiImages(fresh, old, { resume: true }).chat;
+        expect(chat[1].extra.bbiCharChanges.ops).toEqual([{ op: '自己的' }]);
+    });
+    it('1.8.14 起接续的聊天不再去重，第一层碰巧一样的也留着', () => {
+        const { old, fresh } = make();
+        old[0].chat_metadata.novel_importer_resume = { mode: 'v2', mergedStart: 2, count: 4, charOpsClean: 1 };
+        old[1].extra.bbiCharChanges = ops('玩的时候换衣服');
+        expect(C.carryBbiImages(fresh, old, { resume: true }).chat[1].extra.bbiCharChanges.ops).toEqual([{ op: '玩的时候换衣服' }]);
+    });
+    it('夹在小说中间的楼层：变化跟着它前面那层，接续也不丢', () => {
+        const { old, fresh } = make();
+        old.splice(2, 0, { name: '书', is_user: false, mes: '夹在中间', extra: { bbiCharChanges: ops('中间的') } });
+        for (const resume of [true, false]) {
+            const chat = C.carryBbiImages(fresh, old, { resume }).chat;
+            expect(chat[1].extra.bbiCharChanges.ops).toEqual([{ op: '小说里的变化' }, { op: '中间的' }]);
+        }
+    });
+    it('旧聊天的小说层全被隐藏：小说层的图照样搬，玩出来的图和变化不会跑到小说层', () => {
+        const { old, fresh } = make();
+        old[1].is_system = old[2].is_system = true;
+        const t2 = '<bbi_image>小说的图</bbi_image>';
+        old[2].mes = `${old[2].mes}\n${t2}`;
+        old[2].extra.bbiImage = { 0: { h: [{ url: 'novel.png', slotSeq: 0 }] } };
+        const chat = C.carryBbiImages(fresh, old, { resume: true }).chat;
+        expect(chat[2].mes.includes(t2)).toBe(true);
+        expect(JSON.stringify(chat).includes('林雪回头')).toBe(false);
+        expect(chat[1].extra.bbiCharChanges.ops).toEqual([{ op: '小说里的变化' }]);
+        expect(chat[2].extra.bbiCharChanges).toBe(undefined);
+    });
+    it('不勾接续：玩出来的楼层和图不带，角色变化放小说最后一层', () => {
+        const { old, fresh } = make();
+        const chat = C.carryBbiImages(fresh, old).chat;
+        expect(chat.length).toBe(3);
+        expect(JSON.stringify(chat).includes('a.png')).toBe(false);
+        expect(chat[1].extra.bbiCharChanges.ops).toEqual([{ op: '小说里的变化' }]);
+        expect(chat[2].extra.bbiCharChanges.ops).toEqual([{ op: '玩的时候换衣服' }]);
     });
 });
