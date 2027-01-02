@@ -55,7 +55,7 @@
         }
     }
 
-    const TASKS = { create: '新建条目', all: '全部统一改', edit: '只改部分', tidy: '整理成模板格式', chat: '试聊', check: '检查矛盾', post: '写发布帖' };
+    const TASKS = { talk: '聊想法', create: '新建条目', all: '全部统一改', edit: '只改部分', tidy: '整理成模板格式', chat: '试聊', check: '检查矛盾', post: '写发布帖' };
     const defaultPreset = () => ({ name: '插件默认', squash: false, entries: [{ id: 'cw-rules', name: '创作准则', role: 'system', content: C.DEFAULT_RULES, enabled: true, position: 'relative', depth: 4, order: 100 }, ...NC.presetDefaults().entries] });
     const presetById = (id) => settings.presets.find((x) => x.id === id);
     const taskPreset = (task) => presetById(settings.taskPreset[task] ?? settings.taskPreset.default);
@@ -337,7 +337,7 @@
         if (error) toast(`${label}：${error}`, calm ? '' : 'bad');
         else if (!here || S.screen !== 'run') toast(`${p.name}：${label}完成`);
         if (here) {
-            if (S.screen === 'run' && !error) go(done);
+            if (S.screen === 'run' && !error) go(typeof done === 'function' ? done() : done);
             else if (S.screen === 'run' || S.screen === 'list') redraw();
         }
         return undefined;
@@ -373,17 +373,98 @@
         liveTimer = setTimeout(() => {
             liveTimer = null;
             const t = taskOf();
-            const box = S.open && t && S.root.querySelector('#cw-live');
+            const live = S.open && t && S.root.querySelector('#cw-live');
+            // 聊天气泡自己不滚动，滚的是整页
+            const box = live && t.screen === 'talk' && S.screen === 'talk' ? S.root.querySelector('.cw-body') : live;
             if (!box) return;
             // 正在往上翻看时不抢滚动条
             const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-            box.textContent = liveText(t);
+            live.textContent = liveText(t);
             if (atEnd) box.scrollTop = box.scrollHeight;
             S.root.querySelector('#cw-live-msg').textContent = liveMsg(t);
         }, 200);
     }
-    const liveText = (t) => [...t.texts.values()].map((x) => x.slice(-1500)).join('\n\n────────\n\n') || '等待回复…';
+    const liveText = (t) => [...t.texts.values()].map((x) => (t.screen === 'talk' ? x : x.slice(-1500))).join('\n\n────────\n\n') || '等待回复…';
     const liveMsg = (t) => t.msg || `已收到 ${num([...t.texts.values()].reduce((a, x) => a + x.length, 0))} 字，用时 ${Math.round((Date.now() - t.started) / 1000)} 秒`;
+
+    // ---------- 先聊想法 ----------
+
+    const noThink = (s) => s.replace(/<(think|thinking)>[\s\S]*?<\/\1>/gi, '').trim();
+    const talkOf = (p) => (p.talk = p.talk || { history: [], scope: '', images: [] });
+    /** 聊的时候 AI 能看到的条目；状态栏又长又用不上，不算 */
+    const talkItems = (p) => p.items.filter((x) => x.type !== 'status');
+    /** scope：all 全文 / sel 只有选中的发全文 / dir 只有名称和摘要。没选过时看条目页有没有选 */
+    const talkScope = (p) => {
+        const sel = C.selection(talkItems(p), p.modes);
+        const has = sel.edit.length + sel.ref.length > 0;
+        const s = talkOf(p).scope || (has ? 'sel' : 'all');
+        return s === 'sel' && !has ? 'dir' : s;
+    };
+    function talkMessages(p, extra) {
+        const items = talkItems(p);
+        const scope = talkScope(p);
+        const full = items.filter((x) => scope === 'all' || (scope === 'sel' && C.modeOf(p.modes, x) !== 'off')).map((x) => x.id);
+        const H = talkOf(p).history.map((m) => ({ role: m.user ? 'user' : 'assistant', content: m.text, ...(m.images && m.images.length ? { images: m.images } : {}) }));
+        if (extra) H.push({ role: 'user', content: extra });
+        return fillSlot('talk', [{ role: 'system', content: C.buildTalkPrompt({ items, full }) }, ...H]);
+    }
+    /** 预设里「本次任务」的位置换成一段对话 */
+    function fillSlot(task, messages) {
+        const MARK = '\u0001cw-slot\u0001';
+        const all = messagesFor(task, MARK);
+        all.splice(all.findIndex((m) => m.content === MARK), 1, ...messages);
+        return all;
+    }
+
+    async function talkReply() {
+        const p = S.p;
+        const talk = talkOf(p);
+        const t = beginTask(p, 'AI 回复');
+        t.screen = 'talk';
+        redraw();
+        scrollEnd();
+        try {
+            const r = await askMessages(t, 'talk', talkMessages(p));
+            talk.history.push({ user: false, text: noThink(r.text) });
+        } catch (e) {
+            toast(e.message, e.aborted ? '' : 'bad');
+        }
+        await endTask(p);
+        if (!S.open || S.p !== p) toast(`${p.name}：AI 回复了`);
+        else if (S.screen === 'talk') redraw();
+        else if (S.screen === 'run') go('talk');
+    }
+
+    /** 聊定了：整理成要求，选好条目，去「修改要求」或「新建」 */
+    function talkDone() {
+        const p = S.p;
+        const talk = talkOf(p);
+        const items = talkItems(p);
+        let next = 'ask';
+        return runTask(p, '整理聊好的要求', { done: () => next, back: 'talk' }, async (t) => {
+            const r = await askMessages(t, 'talk', talkMessages(p, C.TALK_DONE));
+            const x = C.parseTalkReply(r.text, items);
+            const images = talk.history.flatMap((m) => m.images || []).slice(-MAX_IMAGES);
+            p.todo = x.made;
+            if (x.edit.length) {
+                setModes(p, x.edit, x.ref);
+                p.instr = x.instr;
+                p.askImages = images;
+            } else if (x.made.length) {
+                p.todoImages = images;
+                if (S.p === p) useTodo(0);
+                next = 'make';
+            } else throw new Error('没聊出要改哪一条，说清楚改谁再整理');
+        });
+    }
+
+    /** 把聊好的一条新条目填进新建页 */
+    function useTodo(i) {
+        const p = S.p;
+        const [x] = p.todo.splice(i, 1);
+        Object.assign(makeForm(), { mode: 'write', kind: x.kind, idea: x.idea, tags: {}, count: 1, images: [...(p.todoImages || [])] });
+    }
+    const todoCard = (p) => (p.todo && p.todo.length ? card(`<b>聊好的新条目，还有 ${p.todo.length} 条没写</b>${p.todo.map((x, i) => `${note(`${C.TYPES[x.kind]}：${x.idea}`)}${row(btn('去写这条', 'useTodo', i, 'grow') + btn('不写了', 'dropTodo', i))}`).join('')}`) : '');
 
     // ---------- 改条目 ----------
 
@@ -642,7 +723,7 @@
         ['ver', '版本', 'M12 7v5l3 2M21 12a9 9 0 1 1-3-6.7'],
     ];
     const isNav = (k) => NAV.some((x) => x[0] === k);
-    const TITLE = { home: '写卡工坊', pick: '选角色卡', batch: '批量导入', preset: '预设和模板', api: '接口设置', reverse: '逆向结果', convert: '转写卡助手对话', tidy: '整理成模板格式', detail: '编辑条目', ask: '修改要求', plan: '改动计划', run: '正在处理', review: '逐条审阅', link: '连带修改提醒', regex: '状态栏和正则预览', post: '发布帖', vdiff: '和现在对比' };
+    const TITLE = { home: '写卡工坊', talk: '聊想法', pick: '选角色卡', batch: '批量导入', preset: '预设和模板', api: '接口设置', reverse: '逆向结果', convert: '转写卡助手对话', tidy: '整理成模板格式', detail: '编辑条目', ask: '修改要求', plan: '改动计划', run: '正在处理', review: '逐条审阅', link: '连带修改提醒', regex: '状态栏和正则预览', post: '发布帖', vdiff: '和现在对比' };
     const BACK = { convert: 'ver', tidy: 'list', detail: 'list', ask: 'list', plan: 'ask', run: 'list', review: 'list', link: 'list', regex: 'ver', post: 'ver', vdiff: 'ver' };
 
     const lampText = (it) => {
@@ -785,19 +866,20 @@
                 return `<button type="button" class="${on ? `on ${m}` : ''}" aria-pressed="${on}" data-act="mode" data-arg="${it.id}|${m}" ${lock ? 'disabled title="已锁定"' : ''}>${lock ? '锁' : text}</button>`;
             };
             let banner = '';
-            if (t) banner = card(row(`<span class="grow">${esc(t.label)}中</span>${btn('查看', 'goTo', 'run')}`));
+            if (t) banner = card(row(`<span class="grow">${esc(t.label)}中</span>${btn('查看', 'goTo', t.screen || 'run')}`));
             else if (left) banner = card(`${row(`<span class="grow">上次还有 ${left} 批没跑完</span>${btn('接着跑', 'resume', '', 'pri')}`)}${n ? btn(`先审已完成的 ${n} 处`, 'goTo', 'review') : ''}`);
             else if (n) banner = card(row(`<span class="grow">${n} 处改动等你审阅</span>${btn('去审阅', 'goTo', 'review', 'pri')}`));
             return {
                 body: [
                     banner,
+                    todoCard(p),
                     `<div class="cw-3">${btn('全部改', 'modeAll', 'edit')}${btn('全部参考', 'modeAll', 'ref')}${btn('全不发', 'modeAll', 'off')}</div>`,
                     note('「改」会发全文并允许改动，「参考」只给 AI 看，「不发」默认只附名称和一句摘要。点名字可以编辑、锁定。'),
                     ...p.items.map((it) => `<div class="cw-item ${it.enabled === false ? 'dim' : ''}"><button type="button" class="cw-item-n" data-act="detail" data-arg="${it.id}"><b>${esc(it.name)}</b><span class="cw-note">${C.TYPES[it.type]}，${esc(lampText(it))}${num(tok(it))}</span></button><div class="cw-seg">${seg(it, 'edit', '改')}${seg(it, 'ref', '参考')}${seg(it, 'off', '不发')}</div></div>`),
                     p.items.length ? '' : card(note('还没有条目，去「新建」写第一条。')),
                     row(btn('整理成模板格式', 'goTidy', '', 'grow') + btn('加空白条目', 'addBlank', '', 'grow')),
                 ].join(''),
-                foot: `<div class="grow"><b>改 ${sel.edit.length} 条，参考 ${sel.ref.length} 条</b><span class="cw-note">约 ${num(itemSize(sel))} / 全卡 ${num(total(p.items))} token</span></div>${btn('写修改要求', 'goAsk', '', 'pri')}`,
+                foot: `<div class="grow"><b>改 ${sel.edit.length} 条，参考 ${sel.ref.length} 条</b><span class="cw-note">约 ${num(itemSize(sel))} / 全卡 ${num(total(p.items))} token</span></div>${btn('聊想法', 'goTalk')}${btn('写修改要求', 'goAsk', '', 'pri')}`,
             };
         },
 
@@ -829,6 +911,30 @@
             };
         },
 
+        talk() {
+            const p = S.p;
+            const talk = talkOf(p);
+            const run = taskOf(p);
+            const H = talk.history;
+            const scope = talkScope(p);
+            const sel = C.selection(talkItems(p), p.modes);
+            const n = sel.edit.length + sel.ref.length;
+            const opts = [['all', '全部条目的全文'], ...(n ? [['sel', `条目页选中的 ${n} 条全文，其余摘要`]] : []), ['dir', '只有名称和摘要']];
+            const msg = (m) => `<div class="cw-msg ${m.user ? 'me' : ''}"><div class="cw-msg-t">${esc(m.text)}</div>${(m.images || []).length ? `<div class="cw-chips">${m.images.map((u, i) => `<span class="cw-thumb"><img src="${esc(u)}" alt="附图 ${i + 1}"></span>`).join('')}</div>` : ''}</div>`;
+            const replied = H.some((m) => !m.user);
+            return {
+                body: [
+                    card(`${note('先商量，不动条目。聊定了点「按聊好的改」，AI 会整理出修改要求、选好要改的条目，你看过再开始。')}${field('AI 能看到', select('talkScope', scope, opts))}${note(`每轮约发 ${num(messageTokens(talkMessages(p)))} token`)}`),
+                    ...H.map(msg),
+                    run ? `<div class="cw-msg"><div class="cw-msg-t" id="cw-live">${esc(run.screen === 'talk' ? liveText(run) : `${run.label}中，等它跑完再聊`)}</div><p class="cw-note" id="cw-live-msg">${esc(liveMsg(run))}</p></div>` : '',
+                    run ? '' : row(`${btn('附图', 'talkImg')}${H.length ? btn('撤回上一句', 'talkUndo') + btn(H[H.length - 1].user ? '重新发送' : '换个回答', 'talkRetry') + btn('清空', 'talkClear', '', 'ghost-bad') : ''}`),
+                    !run && (S.ui.talkImg || talk.images.length) ? imageBox('talk', talk.images, '跟着下一句话一起发。模型要支持看图。') : '',
+                    !run && replied ? btn('按聊好的改', 'talkDone', '', 'pri') : '',
+                ].join(''),
+                foot: run ? btn('停止', 'stop', '', 'ghost-bad grow') : `<textarea class="cw-in" data-in="talkSay" rows="2" aria-label="和 AI 聊" placeholder="说说你的想法，不用想得很完整">\n${esc(S.form.talkSay || '')}</textarea>${btn('发送', 'talkSend', '', 'pri')}`,
+            };
+        },
+
         ask() {
             const p = S.p;
             const sel = C.selection(p.items, p.modes);
@@ -843,6 +949,7 @@
             const quick = [['统一口吻', '统一口吻，语气前后一致'], ['精简字数', '精简字数，信息不减'], ['补充细节', '补充细节，写得更具体'], ['去掉空话', '去掉空泛的形容和重复']];
             return {
                 body: [
+                    btn('还没想好？先和 AI 聊聊', 'goTalk'),
                     field('想怎么改？', area('instr', p.instr || '', 5, '比如：时代改成近未来，人物身份、称呼和物件跟着统一')),
                     `<div class="cw-chips">${quick.map(([a, b]) => chip(a, 'quick', b)).join('')}</div>`,
                     imageBox('ask', images, '想让 AI 看图改设定时加，比如「外貌按图改」。模型要支持看图。'),
@@ -965,6 +1072,8 @@
             return {
                 body: [
                     head,
+                    btn('还没想好？先和 AI 聊聊', 'goTalk'),
+                    todoCard(p),
                     `<div class="cw-3">${['worldview', 'main', 'side', 'rule', 'greeting', 'status'].map((k) => btn(C.TYPES[k], 'makeKind', k, f.kind === k ? 'pri' : '')).join('')}</div>`,
                     field('你的想法', area('make.idea', f.idea || '', 5, '几句话就够，缺的由 AI 补全')),
                     imageBox('make', f.images, 'AI 会看图写外貌、衣着和气质，只附图不写想法也行。模型要支持看图。'),
@@ -1284,7 +1393,7 @@
 
     function goBack() {
         if (S.screen === 'detail' && leaveDetail()) toast('已自动保存');
-        const to = S.screen === 'preset' || S.screen === 'api' ? S.ui.setBack : S.screen === 'convert' || S.screen === 'tidy' || S.screen === 'detail' ? S.ui.from : BACK[S.screen];
+        const to = S.screen === 'talk' ? S.ui.talkBack || 'list' : S.screen === 'preset' || S.screen === 'api' ? S.ui.setBack : S.screen === 'convert' || S.screen === 'tidy' || S.screen === 'detail' ? S.ui.from : BACK[S.screen];
         return S.p && to && to !== 'home' ? go(to, true) : goHome();
     }
 
@@ -1331,16 +1440,20 @@
         return r;
     }
 
+    function setModes(p, ids, refs) {
+        p.ranges = null;
+        p.modes = {};
+        for (const it of p.items) p.modes[it.id] = ids.includes(it.id) && !it.locked ? 'edit' : ids.includes(it.id) || refs.includes(it.id) ? 'ref' : 'off';
+    }
+
     /** 标好要改的和参考的，带着要求去「修改要求」页 */
     function goAskWith(ids, instr, refs = []) {
         const p = S.p;
         const locked = pickIds(p, ids).filter((x) => x.locked);
         if (locked.length === ids.length) return toast('这些条目都锁着，先到条目里解锁', 'bad');
         if (locked.length) toast(`「${locked[0].name}」锁着，只当参考`, 'bad');
-        p.modes = {};
-        p.ranges = null;
         p.askImages = [];
-        for (const it of p.items) p.modes[it.id] = ids.includes(it.id) && !it.locked ? 'edit' : ids.includes(it.id) || refs.includes(it.id) ? 'ref' : 'off';
+        setModes(p, ids, refs);
         p.instr = instr;
         save();
         return go('ask');
@@ -1385,17 +1498,14 @@
     async function chatReply() {
         const p = S.p;
         const { messages, hits } = C.buildTryChat(p.items, p.tryChat.history, names());
-        // 预设里「本次任务」的位置换成试聊的对话
-        const MARK = '\u0001cw-chat\u0001';
-        const all = messagesFor('chat', MARK);
-        all.splice(all.findIndex((m) => m.content === MARK), 1, ...messages);
+        const all = fillSlot('chat', messages);
         const chat = p.tryChat;
         const t = beginTask(p, '等回复');
         redraw();
         scrollEnd();
         try {
             const r = await askMessages(t, 'chat', all);
-            chat.history.push({ user: false, text: r.text.replace(/<(think|thinking)>[\s\S]*?<\/\1>/gi, '').trim(), hits: hits.map((x) => x.id) });
+            chat.history.push({ user: false, text: noThink(r.text), hits: hits.map((x) => x.id) });
         } catch (e) {
             toast(e.message, e.aborted ? '' : 'bad');
         }
@@ -1447,10 +1557,11 @@
         });
     }
 
-    /** 附图放在哪：新建页跟着表单，修改要求页跟着这张卡 */
+    /** 附图放在哪：新建页跟着表单，聊想法和修改要求跟着这张卡 */
+    const imageList = (where) => (where === 'make' ? S.ui.make.images : where === 'talk' ? talkOf(S.p).images : (S.p.askImages = S.p.askImages || []));
     async function addImages(where, blobs) {
         const p = S.p;
-        const list = where === 'make' ? S.ui.make.images : (p.askImages = p.askImages || []);
+        const list = imageList(where);
         const room = MAX_IMAGES - list.length;
         const bad = [];
         for (const b of blobs.slice(0, room)) {
@@ -1462,7 +1573,7 @@
         }
         if (bad.length) toast(`${bad.join('、')} 打不开，换成 JPG、PNG 或 WebP 图片`, 'bad');
         else if (blobs.length > room) toast(`最多 ${MAX_IMAGES} 张，多的没加`, 'bad');
-        if (where === 'ask') save(p);
+        if (where !== 'make') save(p);
         if (S.p === p && S.screen === where) redraw();
     }
 
@@ -1476,8 +1587,8 @@
         faceImage: (where) => busy('读取卡面…', async () => addImages(where, [await ST.cardFace(S.p)])),
         dropImage: (arg) => {
             const [where, i] = arg.split('|');
-            (where === 'make' ? S.ui.make.images : S.p.askImages).splice(Number(i), 1);
-            if (where === 'ask') save();
+            imageList(where).splice(Number(i), 1);
+            if (where !== 'make') save();
             redraw();
         },
 
@@ -1486,6 +1597,69 @@
             if (S.screen !== 'preset' && S.screen !== 'api') S.ui.setBack = S.screen;
             go(k);
         },
+        // ---------- 先聊想法 ----------
+        goTalk: () => {
+            const from = S.screen;
+            S.ui.talkBack = from;
+            // 已经写了一半的要求带过去接着聊
+            const draft = from === 'ask' ? S.p.instr : from === 'make' ? S.ui.make.idea : '';
+            if (!S.form.talkSay && !talkOf(S.p).history.length) S.form.talkSay = draft || '';
+            go('talk');
+            if (talkOf(S.p).history.length) scrollEnd();
+        },
+        talkImg: () => {
+            S.ui.talkImg = !S.ui.talkImg;
+            redraw();
+            scrollEnd();
+        },
+        talkSend: () => {
+            const talk = talkOf(S.p);
+            const text = (S.form.talkSay || '').trim();
+            if (taskOf()) return undefined;
+            if (!text && !talk.images.length) return toast('先说点什么', 'bad');
+            talk.history.push({ user: true, text: text || '看看这张图。', images: talk.images });
+            talk.images = [];
+            S.ui.talkImg = false;
+            S.form.talkSay = '';
+            save();
+            return talkReply();
+        },
+        talkRetry: () => {
+            const H = talkOf(S.p).history;
+            if (!H[H.length - 1].user) H.pop();
+            return talkReply();
+        },
+        talkUndo: () => {
+            const talk = talkOf(S.p);
+            const H = talk.history;
+            if (!H[H.length - 1].user) H.pop();
+            // 撤回的话放回输入框，改一改再发
+            const m = H.pop();
+            if (m) {
+                S.form.talkSay = m.text;
+                talk.images = m.images || [];
+            }
+            save();
+            redraw();
+        },
+        talkClear: async () => {
+            if (!(await confirmBox('清空对话', '这张卡里聊过的想法会删掉，条目不受影响。', '清空', 'bad'))) return;
+            S.p.talk = null;
+            save();
+            redraw();
+        },
+        talkDone,
+        useTodo: (i) => {
+            useTodo(Number(i));
+            save();
+            go('make');
+        },
+        dropTodo: (i) => {
+            S.p.todo.splice(Number(i), 1);
+            save();
+            redraw();
+        },
+
         goTidy: () => {
             S.ui.tidy = null;
             S.ui.from = S.screen;
@@ -2117,6 +2291,10 @@
         } else if (group.startsWith('batch')) {
             settings.batch[{ batchPolicy: 'policy', batchBind: 'bind', batchRegex: 'regex' }[k]] = v;
             saveSettings();
+        } else if (k === 'talkScope') {
+            talkOf(S.p).scope = v;
+            save();
+            redraw();
         } else {
             S.ui[k] = v;
             if (k === 'rxFrom') redraw();

@@ -14,7 +14,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.1.1';
+    const VERSION = '1.2.0';
 
     // ============================================
     // 常量
@@ -756,6 +756,49 @@ ${templates}`;
             '只提取文字里有根据的人物、地点、势力和规则，龙套不用写。',
             TIDY_FORMAT(templates),
         );
+    }
+
+    /**
+     * 先聊想法：给 AI 看的角色卡。full：哪些条目发全文（id 列表），其余只有名称和摘要。
+     * 条目编号就是在 items 里的顺序，整理要求时靠它认条目
+     */
+    function buildTalkPrompt({ items, full = [] }) {
+        const lock = (it) => (it.locked ? ' 锁定="作者不让改"' : '');
+        const rows = items.map((it, i) => ({ it, n: i + 1 }));
+        const a = rows.filter((x) => full.includes(x.it.id));
+        const b = rows.filter((x) => !full.includes(x.it.id));
+        return join(
+            '# 任务：和作者商量怎么写、怎么改这张角色卡',
+            a.length ? `## 条目全文\n${a.map(({ it, n }) => `<条目 id="${n}" ${attrs(it)}${lock(it)}>\n${it.content}\n</条目>`).join('\n\n')}` : '',
+            b.length ? `## ${a.length ? '其余' : '已有'}条目（只有名称和摘要）\n${b.map(({ it, n }) => `- ${n}. ${TYPES[it.type]}「${it.name}」${it.locked ? '（锁定）' : ''}：${summaryOf(it)}`).join('\n')}` : '',
+            `## 怎么聊
+现在只商量，不动手改，不要输出改好的条目全文。
+- 顺着作者的想法往下推：指出会牵动哪些条目、和哪些设定冲突，给两三个具体的做法让作者挑，说明你推荐哪个。
+- 想法不清楚时，一次只问一两个最关键的问题。
+- 需要看某条的全文才能判断时，直接说要看哪一条。
+- 像平常聊天那样说话，简短具体，不用 Markdown 标题和表格。提到条目时写名称，不写编号。`,
+        );
+    }
+
+    /** 聊完以后，让 AI 把聊定的内容整理成一份要求 */
+    const TALK_DONE = `聊到这里。把我们聊定的内容整理出来，接下来会按它动手改。动手的人看不到这段对话，所以要求要写完整，具体到改哪里、改成什么。
+- 只写已经定下来的，我否掉的、还没定的都不要写进去。
+- 「改」列出要改的条目编号，「参考」列出改的时候需要对照的条目编号，锁定的条目不能放进「改」。
+- 要新写的条目放进「新建」，类型从 世界观、主角、配角、规则、开场白、状态栏 里选；没有就给空数组。
+只输出一个 JSON，不要写别的：
+{"要求": "分条写清楚", "改": [1], "参考": [2], "新建": [{"类型": "配角", "想法": "这个条目要写什么"}]}`;
+
+    function parseTalkReply(text, items) {
+        const j = parseJson(dropThinking(text)) || {};
+        const pick = (x) => uniq((Array.isArray(x) ? x : [x]).map((n) => items[Number(n) - 1]).filter(Boolean).map((it) => it.id));
+        const locked = (id) => items.find((x) => x.id === id).locked;
+        const want = pick(j.改);
+        const edit = want.filter((id) => !locked(id));
+        const say = (x) => (Array.isArray(x) ? x.map(str).join('\n') : str(x)).trim();
+        const made = (Array.isArray(j.新建) ? j.新建 : []).map((x) => ({ kind: ['worldview', 'main', 'side', 'rule', 'greeting', 'status'].find((k) => TYPES[k] === str(x && x.类型).trim()) || 'side', idea: say(x && x.想法) })).filter((x) => x.idea);
+        const instr = say(j.要求);
+        if (!instr && !made.length) throw new Error('还没聊出能动手的内容，再多聊几句');
+        return { instr, edit, ref: uniq([...pick(j.参考), ...want.filter(locked)]).filter((id) => !edit.includes(id)), made };
     }
 
     function buildCheckPrompt(items) {
@@ -1628,7 +1671,7 @@ version: 1
         buildWorldEntries, buildBook, cardFields, buildCard,
         toHelperBlocks, parseHelperBlocks, latestBlocks, itemFromBlock,
         segments, summaryOf, modeOf, selection, withImages, refSection, dirSection,
-        buildEditPrompt, buildPlanPrompt, buildCreatePrompt, buildTidyPrompt, buildExtractPrompt, buildCheckPrompt, buildPostPrompt,
+        buildEditPrompt, buildPlanPrompt, buildCreatePrompt, buildTidyPrompt, buildExtractPrompt, buildCheckPrompt, buildPostPrompt, buildTalkPrompt, TALK_DONE, parseTalkReply,
         parseEditReply, parsePlanReply, parseCheckReply, parseCreateReply, parseJson, applyLineOps,
         makeBatches, applyChanges, pushVersion, regexOf, setRegex, compareVersion, restoreItem,
         diffLines, inlineDiff, triggered, localCheck, findRelated, renameCount, renameAll,

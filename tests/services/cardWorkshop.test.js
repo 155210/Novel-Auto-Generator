@@ -169,6 +169,27 @@ describe('解析 AI 的改动', () => {
     });
 });
 
+describe('先聊想法', () => {
+    it('选中的发全文，其余只有摘要，编号一致', () => {
+        const p = project();
+        const s = C.buildTalkPrompt({ items: p.items, full: [byName(p, '沈曼').id] });
+        expect(s).toContain(`<条目 id="${p.items.indexOf(byName(p, '沈曼')) + 1}"`);
+        expect(s).toContain(`- ${p.items.indexOf(byName(p, '世界观')) + 1}. 世界观「世界观」`);
+        expect(s).not.toContain('<world_view>');
+    });
+
+    it('整理出要求、要改的条目和新条目，锁定的只当参考', () => {
+        const p = project();
+        const n = (x) => p.items.indexOf(byName(p, x)) + 1;
+        const r = C.parseTalkReply(JSON.stringify({ 要求: ['一', '二'], 改: [n('沈曼'), n('状态栏'), 99], 参考: [n('世界观')], 新建: [{ 类型: '主角', 想法: '记者' }, { 类型: '配角' }] }), p.items);
+        expect(r.instr).toBe('一\n二');
+        expect(r.edit).toEqual([byName(p, '沈曼').id]);
+        expect(r.ref.sort()).toEqual([byName(p, '世界观').id, byName(p, '状态栏').id].sort());
+        expect(r.made).toEqual([{ kind: 'main', idea: '记者' }]);
+        expect(() => C.parseTalkReply('{"要求":"","改":[]}', p.items)).toThrow();
+    });
+});
+
 describe('版本、检查、触发', () => {
     it('采用的改动存成新版本，能单条退回', () => {
         const p = project();
