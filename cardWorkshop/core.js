@@ -14,7 +14,7 @@
 (function (root) {
     'use strict';
 
-    const VERSION = '1.0.0';
+    const VERSION = '1.1.0';
 
     // ============================================
     // 常量
@@ -627,6 +627,12 @@
 
     /** 每行标行号，AI 按行号说要改哪里 */
     const numbered = (text) => nl(text).split('\n').map((l, i) => `${i + 1}| ${l}`).join('\n');
+
+    /** 带了附图时，在作者的要求后面说明图片怎么用 */
+    function withImages(text, count) {
+        if (!count) return text;
+        return `${str(text).trim() || '根据附图来写。'}\n\n随消息附了 ${count} 张图片，按上面的要求参考。写外貌、发型、衣着、配饰、体态和气质时以图片为准，写具体看得到的细节；图上看不出的（身世、性格、经历）按要求和已有设定来补，不要写「图中」「图片里」这类话。`;
+    }
 
     function refSection(ref, refSummary) {
         if (!ref.length) return '';
@@ -1621,7 +1627,7 @@ version: 1
         normalizeCard, detectJson, itemsFromCard, createProject, newEntry, makeFieldItem, makeGreetingItem, sortItems,
         buildWorldEntries, buildBook, cardFields, buildCard,
         toHelperBlocks, parseHelperBlocks, latestBlocks, itemFromBlock,
-        segments, summaryOf, modeOf, selection, refSection, dirSection,
+        segments, summaryOf, modeOf, selection, withImages, refSection, dirSection,
         buildEditPrompt, buildPlanPrompt, buildCreatePrompt, buildTidyPrompt, buildExtractPrompt, buildCheckPrompt, buildPostPrompt,
         parseEditReply, parsePlanReply, parseCheckReply, parseCreateReply, parseJson, applyLineOps,
         makeBatches, applyChanges, pushVersion, regexOf, setRegex, compareVersion, restoreItem,

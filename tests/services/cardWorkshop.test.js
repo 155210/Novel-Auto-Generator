@@ -309,4 +309,27 @@ describe('和酒馆对接', () => {
         expect(sent).not.toContain('小林');
         expect(r.text).toBe('{{user}} 和 <user> 进门');
     });
+
+    it('附图：酒馆当前连接在发出前换成图片，文字补全时说清楚发不了', async () => {
+        const base = globalThis.SillyTavern.getContext();
+        const on = new Set();
+        let sent;
+        const eventSource = { on: (_, f) => on.add(f), removeListener: (_, f) => on.delete(f) };
+        const generateRaw = async ({ prompt }) => {
+            sent = prompt.map((m) => ({ ...m, content: String(m.content) }));
+            for (const f of on) f({ chat: sent });
+            return '好';
+        };
+        const ctx = { ...base, generateRaw, eventSource, eventTypes: { CHAT_COMPLETION_PROMPT_READY: 'x' }, mainApi: 'openai' };
+        globalThis.SillyTavern = { getContext: () => ctx };
+        const go = () => ST.callAI({ kind: 'tavern' }, [{ role: 'system', content: 'a' }, { role: 'user', content: '看图', images: ['data:1', 'data:2'] }], { signal: new AbortController().signal, retries: 0 });
+        await go();
+        expect(sent[0].content).toBe('a');
+        expect(sent[1].content).toEqual([{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'data:1' } }, { type: 'image_url', image_url: { url: 'data:2' } }]);
+        expect(on.size).toBe(0);
+        ctx.mainApi = 'textgenerationwebui';
+        let msg = '';
+        await go().catch((e) => (msg = e.message));
+        expect(msg).toContain('发不了图片');
+    });
 });

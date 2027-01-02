@@ -15,6 +15,7 @@
     const ST = window.CardWorkshopST;
     const NC = window.NovelImporterCore;
     const SETTINGS_KEY = 'cardWorkshopSettings';
+    const MAX_IMAGES = 6;
     const PLAN_OVER = 3; // 超过几条就先出计划
 
     // ============================================
@@ -71,7 +72,7 @@
     const apiName = () => (ST.apiChoices().find((x) => x.id === apiOf().kind) || { name: '未设置' }).name;
 
     /** 套上预设，得到要发的消息 */
-    function messagesFor(task, prompt) {
+    function messagesFor(task, prompt, images = []) {
         const sub = (t) => {
             try {
                 return ST.ctx().substituteParams(t);
@@ -79,7 +80,9 @@
                 return t;
             }
         };
-        return NC.assemblePresetMessages(presetFor(task), prompt, sub);
+        const out = NC.assemblePresetMessages(presetFor(task), prompt, sub);
+        if (images.length) out.find((m) => m.content === prompt).images = images;
+        return out;
     }
     const messageTokens = (msgs) => msgs.reduce((a, m) => a + C.estimateTokens(m.content), 0);
 
@@ -140,6 +143,12 @@
     const chip = (text, act, arg, on) => `<button type="button" class="cw-chip ${on ? 'on' : ''}" aria-pressed="${!!on}" data-act="${act}" data-arg="${esc(arg)}">${esc(text)}</button>`;
     const pickCard = (act, arg, on, title, tag, sub) => `<button type="button" class="cw-pick ${on ? 'on' : ''}" aria-pressed="${!!on}" data-act="${act}" data-arg="${esc(arg)}"><span class="cw-pick-t"><b>${esc(title)}</b><i>${esc(tag)}</i></span>${sub ? `<span class="cw-note">${esc(sub)}</span>` : ''}</button>`;
     const srcCard = (title, desc, act, arg = '') => `<button type="button" class="cw-src" data-act="${act}" data-arg="${esc(arg)}"><b>${esc(title)}</b><span class="cw-note">${esc(desc)}</span></button>`;
+    /** 附图：缩略图点一下去掉。where 是 make（新建）或 ask（修改要求） */
+    const imageBox = (where, list, hint) => {
+        const thumbs = list.map((u, i) => `<button type="button" class="cw-thumb" data-act="dropImage" data-arg="${where}|${i}" aria-label="去掉第 ${i + 1} 张附图"><img src="${esc(u)}" alt="附图 ${i + 1}"><span aria-hidden="true">×</span></button>`);
+        const face = S.p.image || S.p.source.type === 'character' ? btn('用这张卡的卡面', 'faceImage', where, 'grow') : '';
+        return card(`<b>附图（${list.length} / ${MAX_IMAGES}）</b>${note(hint)}${thumbs.length ? `<div class="cw-chips">${thumbs.join('')}</div>` : ''}${row(btn('添加图片', 'addImage', where, 'grow', list.length < MAX_IMAGES ? '' : 'disabled') + face)}`);
+    };
     const ENTRY_TYPES = ['worldview', 'main', 'side', 'rule', 'status', 'other'];
     const TYPE_OPTS = ENTRY_TYPES.map((k) => [k, C.TYPES[k]]);
 
@@ -255,13 +264,16 @@
         toast(`已下载 ${name}`);
     }
 
-    function pickFile() {
+    /** 返回选中的文件，没选时是空数组 */
+    function pickFiles(accept = '', multiple = false) {
         return new Promise((resolve) => {
             const f = document.createElement('input');
             f.type = 'file';
+            f.accept = accept;
+            f.multiple = multiple;
             f.style.display = 'none';
             const done = () => {
-                resolve(f.files[0] || null);
+                resolve([...f.files]);
                 f.remove();
             };
             f.addEventListener('change', done);
@@ -330,7 +342,7 @@
         return undefined;
     }
 
-    const ask = (t, key, task, prompt) => askMessages(t, key, messagesFor(task, prompt));
+    const ask = (t, key, task, prompt, images) => askMessages(t, key, messagesFor(task, prompt, images));
 
     async function askMessages(t, key, messages) {
         const r = await ST.callAI(apiOf(), messages, {
@@ -376,8 +388,9 @@
 
     const TOO_LONG = '回复到了最大输出长度，没写完。到接口设置把「最大输出」调大，或把「每批大小」调小';
     const addChange = (p, c) => p.pending.changes.push({ id: C.newId('c'), accept: true, note: '', ...c });
-    function newPending(p, instr, renamed = []) {
-        p.pending = { instr, renamed: [...renamed], changes: [] };
+    /** images：这次用的附图，「只重写这一条」时还要带上 */
+    function newPending(p, instr, renamed = [], images = []) {
+        p.pending = { instr, renamed: [...renamed], changes: [], images };
         S.ui.ri = 0;
     }
 
@@ -405,7 +418,7 @@
         if (!(await dropPending())) return undefined;
         const ids = (x) => x.map((y) => y.id);
         const big = willPlan(p, sel);
-        p.job = { kind: 'edit', task: big ? 'all' : 'edit', instr, edit: ids(sel.edit), ref: ids(sel.ref), off: ids(sel.off), ranges: p.ranges || null, refSummary: settings.refSummary, dir: settings.dir, unify: [], plan: null, batches: null };
+        p.job = { kind: 'edit', task: big ? 'all' : 'edit', instr, edit: ids(sel.edit), ref: ids(sel.ref), off: ids(sel.off), ranges: p.ranges || null, refSummary: settings.refSummary, dir: settings.dir, unify: [], plan: null, batches: null, images: p.askImages || [] };
         if (big) return runPlan(p);
         p.job.batches = [{ ids: ids(sel.edit), status: 'todo' }];
         return runBatches(p);
@@ -415,7 +428,7 @@
         return runTask(p, '读全部条目，列改动计划', { done: 'plan', back: 'ask' }, async (t) => {
             const j = p.job;
             const edit = pickIds(p, j.edit);
-            const r = await ask(t, 'plan', 'all', C.buildPlanPrompt({ edit, ref: pickIds(p, j.ref), off: pickIds(p, j.off), instr: j.instr, refSummary: j.refSummary, dir: j.dir }));
+            const r = await ask(t, 'plan', 'all', C.buildPlanPrompt({ edit, ref: pickIds(p, j.ref), off: pickIds(p, j.off), instr: C.withImages(j.instr, j.images.length), refSummary: j.refSummary, dir: j.dir }), j.images);
             const x = C.parsePlanReply(r.text, edit);
             j.unify = x.unify;
             j.plan = x.plan;
@@ -437,7 +450,7 @@
         const label = tidy ? '整理成模板格式' : '修改条目';
         return runTask(p, label, { done: 'review', back: tidy ? 'tidy' : 'ask' }, async (t) => {
             const j = p.job;
-            if (!p.pending) newPending(p, j.instr || label, j.unify);
+            if (!p.pending) newPending(p, j.instr || label, j.unify, j.images);
             const queue = j.batches.filter((b) => b.status !== 'done');
             queue.forEach((b) => (b.status = 'todo'));
             // 酒馆当前连接一次只能跑一个请求
@@ -472,6 +485,7 @@
 
     async function editBatch(p, t, b) {
         const j = p.job;
+        const images = j.images || [];
         let left = pickIds(p, b.ids).filter((x) => !p.pending.changes.some((c) => c.itemId === x.id));
         // 回复里缺了几条、行号写错时，把这几条单独再要一次
         for (let k = 0; k < 2 && left.length; k++) {
@@ -484,13 +498,14 @@
                     edit: left,
                     ref: pickIds(p, j.ref),
                     off: [...pickIds(p, j.off), ...others],
-                    instr: j.instr,
+                    instr: C.withImages(j.instr, images.length),
                     ranges: j.ranges,
                     unify: j.unify,
                     plan: j.plan ? Object.fromEntries(j.plan.map((x) => [x.id, x.how])) : null,
                     refSummary: j.refSummary,
                     dir: j.dir,
                 }),
+                images,
             );
             const { results, renamed } = C.parseEditReply(r.text, left, j.ranges);
             p.pending.renamed.push(...renamed);
@@ -546,19 +561,21 @@
         const kind = f.kind;
         const extract = f.mode === 'extract';
         const tags = Object.values(f.tags);
+        const { images } = f;
         if (extract && !(f.text || '').trim()) return toast('先粘贴一段文字', 'bad');
-        if (!extract && !(f.idea || '').trim() && !tags.length) return toast('写几句想法，或者选几个标签', 'bad');
+        if (!extract && !(f.idea || '').trim() && !tags.length && !images.length) return toast('写几句想法、选几个标签，或者附一张图', 'bad');
         if (!(await dropPending())) return undefined;
         const ref = p.items.filter((x) => f.ref[x.id]);
         const label = extract ? '提取设定' : `新建${C.TYPES[kind]}`;
         return runTask(p, label, { done: 'review', back: 'make' }, async (t) => {
+            const idea = C.withImages(f.idea, images.length);
             const prompt = extract
-                ? C.buildExtractPrompt({ text: f.text, idea: f.idea, templates: templatesText(['worldview', 'main', 'side', 'rule']), others: p.items.filter((x) => x.kind === 'entry' && x.type !== 'status') })
-                : C.buildCreatePrompt({ types: [kind], template: templateOf(kind), idea: f.idea, tags, ref, off: p.items.filter((x) => !ref.includes(x)), refSummary: settings.refSummary, dir: settings.dir, count: Number(f.count) || 1 });
-            const r = await ask(t, 'make', 'create', prompt);
+                ? C.buildExtractPrompt({ text: f.text, idea, templates: templatesText(['worldview', 'main', 'side', 'rule']), others: p.items.filter((x) => x.kind === 'entry' && x.type !== 'status') })
+                : C.buildCreatePrompt({ types: [kind], template: templateOf(kind), idea, tags, ref, off: p.items.filter((x) => !ref.includes(x)), refSummary: settings.refSummary, dir: settings.dir, count: Number(f.count) || 1 });
+            const r = await ask(t, 'make', 'create', prompt, images);
             const items = C.parseCreateReply(r.text);
             if (!items.length) throw new Error(r.truncated ? TOO_LONG : '回复里没有按格式写的条目，可以重试或换个预设');
-            newPending(p, label);
+            newPending(p, label, [], images);
             for (const it of items) addChange(p, { op: 'add', item: !extract && kind === 'status' ? C.newEntry('status', it.name, it.content, it.keys) : it });
             if (r.truncated) p.pending.warn = '回复没写完就到了最大输出长度，最后一条可能不全。';
         });
@@ -576,6 +593,7 @@
         p.pending = null;
         p.job = null;
         p.ranges = null;
+        p.askImages = [];
         const changedIds = [...edits, ...list.filter((c) => c.op === 'add').map((c) => c.item.id)];
         const rel = edits.length ? C.findRelated(p.items, { changedIds, renamed }) : [];
         p.related = rel.length ? { list: rel, on: Object.fromEntries(rel.map((r) => [r.id, r.strong])), changedIds, renamed, instr } : null;
@@ -596,7 +614,8 @@
         return runTask(p, `重写「${it.name}」`, { done: 'review', back: 'review' }, async (t) => {
             const rest = p.items.filter((x) => x.id !== it.id);
             const ref = rest.filter((x) => C.modeOf(p.modes, x) === 'ref');
-            const r = await ask(t, 'refine', 'edit', C.buildEditPrompt({ edit: [it], ref, off: rest.filter((x) => !ref.includes(x)), instr: msg, refSummary: settings.refSummary, dir: settings.dir }));
+            const images = p.pending.images || [];
+            const r = await ask(t, 'refine', 'edit', C.buildEditPrompt({ edit: [it], ref, off: rest.filter((x) => !ref.includes(x)), instr: C.withImages(msg, images.length), refSummary: settings.refSummary, dir: settings.dir }), images);
             const { results, renamed } = C.parseEditReply(r.text, [it]);
             const x = results[0];
             if (x.status !== 'changed') throw new Error(x.note || 'AI 没有改动');
@@ -632,8 +651,9 @@
     };
 
     function currentPrompt(p, sel) {
-        const o = { ...sel, instr: p.instr || '（还没写）', ranges: p.ranges, refSummary: settings.refSummary, dir: settings.dir };
-        return willPlan(p, sel) ? messagesFor('all', C.buildPlanPrompt(o)) : messagesFor('edit', C.buildEditPrompt(o));
+        const images = p.askImages || [];
+        const o = { ...sel, instr: C.withImages(p.instr || '（还没写）', images.length), ranges: p.ranges, refSummary: settings.refSummary, dir: settings.dir };
+        return willPlan(p, sel) ? messagesFor('all', C.buildPlanPrompt(o), images) : messagesFor('edit', C.buildEditPrompt(o), images);
     }
     /** 只算条目部分大约发多少 */
     function itemSize(sel) {
@@ -812,6 +832,7 @@
             const p = S.p;
             const sel = C.selection(p.items, p.modes);
             const big = willPlan(p, sel);
+            const images = p.askImages || [];
             const off = sel.off.filter((x) => x.type !== 'status');
             const edit = (it) => {
                 const r = p.ranges && p.ranges[it.id];
@@ -823,12 +844,14 @@
                 body: [
                     field('想怎么改？', area('instr', p.instr || '', 5, '比如：时代改成近未来，人物身份、称呼和物件跟着统一')),
                     `<div class="cw-chips">${quick.map(([a, b]) => chip(a, 'quick', b)).join('')}</div>`,
+                    imageBox('ask', images, '想让 AI 看图改设定时加，比如「外貌按图改」。模型要支持看图。'),
                     card(
                         [
                             h('这次会发给 AI'),
                             ...sel.edit.map(edit),
                             ...sel.ref.map(ref),
                             settings.dir && off.length ? line(`其余 ${off.length} 条的名称和摘要`, num(C.estimateTokens(C.dirSection(sel.off)))) : '',
+                            images.length ? line(`附图 ${images.length} 张`, big ? '计划和每批都带，token 另算' : 'token 另算') : '',
                             `<div class="cw-sum"><b>连预设和格式说明共约 ${num(messageTokens(currentPrompt(p, sel)))} token</b></div>`,
                             big ? note('条目比较多，会先读一遍全部条目列出计划，你确认后再分批改。') : '',
                         ].join(''),
@@ -931,7 +954,7 @@
             const fromChat = card(`<b>从写卡助手的聊天收进来</b>${note('当前聊天里有新写的内容时，同名的更新、没有的新增，先审阅再保存。')}${btn('读取当前聊天', 'mergeChat')}`);
             if (f.mode === 'extract') {
                 return {
-                    body: [head, field('粘贴小说片段、设定草稿', area('make.text', f.text || '', 9, '拆成人物、地点和规则条目')), field('补充要求（可不填）', area('make.idea', f.idea || '', 2)), fromChat].join(''),
+                    body: [head, field('粘贴小说片段、设定草稿', area('make.text', f.text || '', 9, '拆成人物、地点和规则条目')), field('补充要求（可不填）', area('make.idea', f.idea || '', 2)), imageBox('make', f.images, '文字配了图时一起发给 AI。模型要支持看图。'), fromChat].join(''),
                     foot: btn('开始提取', 'startCreate', '', 'pri grow'),
                 };
             }
@@ -943,6 +966,7 @@
                     head,
                     `<div class="cw-3">${['worldview', 'main', 'side', 'rule', 'greeting', 'status'].map((k) => btn(C.TYPES[k], 'makeKind', k, f.kind === k ? 'pri' : '')).join('')}</div>`,
                     field('你的想法', area('make.idea', f.idea || '', 5, '几句话就够，缺的由 AI 补全')),
+                    imageBox('make', f.images, 'AI 会看图写外貌、衣着和气质，只附图不写想法也行。模型要支持看图。'),
                     ...groups.map(([g, list]) => card(`<b>${g}标签</b><div class="cw-chips">${list.map((t) => chip(t.name, 'tag', t.name, f.tags[t.name])).join('')}</div>`)),
                     groups.length && f.kind !== 'main' && f.kind !== 'side' && !settings.helperTags ? btn('读取写卡助手里的世界观、规则、文风标签', 'helperTags') : '',
                     f.kind === 'greeting' || f.kind === 'side' ? field('写几个', select('make.count', f.count || 1, [1, 2, 3, 4, 5].map((n) => [n, n]))) : '',
@@ -1146,7 +1170,7 @@
     };
 
     function makeForm() {
-        const f = (S.ui.make = S.ui.make || { kind: 'side', mode: 'write', tags: {}, ref: null });
+        const f = (S.ui.make = S.ui.make || { kind: 'side', mode: 'write', tags: {}, ref: null, images: [] });
         if (!f.ref) f.ref = Object.fromEntries(S.p.items.filter((x) => x.type === 'worldview' || x.type === 'main').map((x) => [x.id, true]));
         return f;
     }
@@ -1314,6 +1338,7 @@
         if (locked.length) toast(`「${locked[0].name}」锁着，只当参考`, 'bad');
         p.modes = {};
         p.ranges = null;
+        p.askImages = [];
         for (const it of p.items) p.modes[it.id] = ids.includes(it.id) && !it.locked ? 'edit' : ids.includes(it.id) || refs.includes(it.id) ? 'ref' : 'off';
         p.instr = instr;
         save();
@@ -1421,7 +1446,30 @@
         });
     }
 
+    /** 附图放在哪：新建页跟着表单，修改要求页跟着这张卡 */
+    async function addImages(where, blobs) {
+        const p = S.p;
+        const list = where === 'make' ? S.ui.make.images : (p.askImages = p.askImages || []);
+        const room = MAX_IMAGES - list.length;
+        for (const b of blobs.slice(0, room)) list.push(await ST.shrinkImage(b));
+        if (blobs.length > room) toast(`最多 ${MAX_IMAGES} 张，多的没加`, 'bad');
+        if (where === 'ask') save(p);
+        if (S.p === p && S.screen === where) redraw();
+    }
+
     const ACT = {
+        addImage: async (where) => {
+            const files = await pickFiles('image/*', true);
+            if (files.length) await busy('处理图片…', () => addImages(where, files));
+        },
+        faceImage: (where) => busy('读取卡面…', async () => addImages(where, [await ST.cardFace(S.p)])),
+        dropImage: (arg) => {
+            const [where, i] = arg.split('|');
+            (where === 'make' ? S.ui.make.images : S.p.askImages).splice(Number(i), 1);
+            if (where === 'ask') save();
+            redraw();
+        },
+
         goTo: (k) => go(k),
         goSet: (k) => {
             if (S.screen !== 'preset' && S.screen !== 'api') S.ui.setBack = S.screen;
@@ -1463,7 +1511,7 @@
         },
         openChar: (avatar) => busy('读取角色卡…', async () => addProject(await ST.openCharacter(avatar))),
         fromFile: async () => {
-            const f = await pickFile();
+            const [f] = await pickFiles();
             if (!f) return undefined;
             return busy('读取文件…', async () => {
                 const { json, image, base } = await readCardFile(f);
@@ -1584,7 +1632,7 @@
         },
         viewPrompt: () => {
             const m = currentPrompt(S.p, C.selection(S.p.items, S.p.modes));
-            return textBox(`完整提示词，约 ${num(messageTokens(m))} token`, m.map((x) => `【${{ system: '系统', user: '用户', assistant: 'AI' }[x.role]}】\n${x.content}`).join('\n\n'));
+            return textBox(`完整提示词，约 ${num(messageTokens(m))} token`, m.map((x) => `【${{ system: '系统', user: '用户', assistant: 'AI' }[x.role]}】\n${x.content}${x.images ? `\n\n（附图 ${x.images.length} 张）` : ''}`).join('\n\n'));
         },
         startEdit,
         replan: () => runPlan(S.p),
@@ -1916,7 +1964,7 @@
             redraw();
         },
         importPreset: async () => {
-            const f = await pickFile();
+            const [f] = await pickFiles();
             if (!f) return undefined;
             return busy('读取预设…', async () => {
                 let j;

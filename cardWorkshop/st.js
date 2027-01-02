@@ -209,6 +209,37 @@
         return blankPng(p.card.data.name);
     }
 
+    /** 图片缩到长边 1280 再发，省流量也省 token。返回 data: 地址 */
+    async function shrinkImage(blob) {
+        const url = URL.createObjectURL(blob);
+        try {
+            const img = new Image();
+            await new Promise((resolve, reject) => {
+                img.onload = resolve;
+                img.onerror = () => reject(new Error('这张图打不开，换成 JPG、PNG 或 WebP'));
+                img.src = url;
+            });
+            const k = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+            const cv = document.createElement('canvas');
+            cv.width = Math.max(1, Math.round(img.naturalWidth * k));
+            cv.height = Math.max(1, Math.round(img.naturalHeight * k));
+            const g = cv.getContext('2d');
+            g.fillStyle = '#fff'; // 透明底的图转 JPG 会变黑
+            g.fillRect(0, 0, cv.width, cv.height);
+            g.drawImage(img, 0, 0, cv.width, cv.height);
+            return cv.toDataURL('image/jpeg', 0.88);
+        } finally {
+            URL.revokeObjectURL(url);
+        }
+    }
+
+    /** 这张卡自己的卡面，没有时返回 null */
+    async function cardFace(p) {
+        if (p.image) return new Blob([p.image], { type: 'image/png' });
+        if (p.source.type !== 'character') return null;
+        return new Blob([await fetchBytes(`/characters/${encodeURIComponent(p.source.avatar)}?t=${Date.now()}`)]);
+    }
+
     async function exportPng(p) {
         return C.writeCardPng(await imageOf(p), C.buildCard(p));
     }
@@ -594,6 +625,26 @@ catch(x){clearTimeout(t);postMessage({t:'err',idle:c.signal.aborted,message:Stri
     const hideMacros = (s) => s.replace(/\{\{/g, '⦃').replace(/\}\}/g, '⦄').replace(/<(user|bot|char)>/gi, '⟨$1⟩');
     const showMacros = (s) => s.replace(/⦃/g, '{{').replace(/⦄/g, '}}').replace(/⟨(user|bot|char)⟩/gi, '<$1>');
 
+    /** 带图的消息换成接口认的写法：文字一段、图片各一段 */
+    const withParts = (text, images) => [{ type: 'text', text }, ...images.map((url) => ({ type: 'image_url', image_url: { url } }))];
+    const toWire = (m) => ({ role: m.role, content: m.images ? withParts(m.content, m.images) : m.content });
+
+    /** generateRaw 只收文字：先放一个记号，等酒馆处理完宏、发出去之前再换成图片 */
+    function attachImages(c, messages) {
+        const marks = messages.map((m, i) => (m.images ? { mark: `[[cw-image-${Date.now()}-${i}]]`, images: m.images } : null));
+        if (!marks.some(Boolean)) return { marks, off: () => {} };
+        const ev = (c.eventTypes || c.event_types || {}).CHAT_COMPLETION_PROMPT_READY;
+        if (!c.eventSource || !ev || (c.mainApi && c.mainApi !== 'openai')) throw fail('酒馆现在的连接不是聊天补全，发不了图片。换成聊天补全，或在接口设置里换一个接口', false);
+        const put = ({ chat }) => {
+            for (const m of chat || []) {
+                const x = typeof m.content === 'string' && marks.find((y) => y && m.content.includes(y.mark));
+                if (x) m.content = withParts(m.content.replace(x.mark, '').trim(), x.images);
+            }
+        };
+        c.eventSource.on(ev, put);
+        return { marks, off: () => c.eventSource.removeListener(ev, put) };
+    }
+
     async function callOnce(api, messages, o) {
         const s = importerSettings();
         if (api.kind === 'importer') {
@@ -605,21 +656,28 @@ catch(x){clearTimeout(t);postMessage({t:'err',idle:c.signal.aborted,message:Stri
             }
             for (const k of ['model', 'messages', 'stream']) delete extra[k];
             if (s.reasoningEffort) extra.reasoning_effort = s.reasoningEffort;
-            return openaiCall({ endpoint: s.apiEndpoint, key: s.apiKey, model: s.apiModel, extra }, messages, o);
+            return openaiCall({ endpoint: s.apiEndpoint, key: s.apiKey, model: s.apiModel, extra }, messages.map(toWire), o);
         }
-        if (api.kind === 'custom') return openaiCall({ endpoint: api.endpoint, key: api.key, model: api.model }, messages, o);
+        if (api.kind === 'custom') return openaiCall({ endpoint: api.endpoint, key: api.key, model: api.model }, messages.map(toWire), o);
         const c = ctx();
         const race = (p) => Promise.race([p, new Promise((_, rej) => o.signal.addEventListener('abort', () => rej(ABORTED()), { once: true }))]);
         try {
             if (String(api.kind).startsWith('profile:')) {
-                const r = await race(c.ConnectionManagerRequestService.sendRequest(api.kind.slice(8), messages, o.maxTokens, { stream: false, signal: o.signal, extractData: true, includePreset: false, includeInstruct: false }, o.temperature !== '' && o.temperature !== null ? { temperature: Number(o.temperature) } : {}));
+                const r = await race(c.ConnectionManagerRequestService.sendRequest(api.kind.slice(8), messages.map(toWire), o.maxTokens, { stream: false, signal: o.signal, extractData: true, includePreset: false, includeInstruct: false }, o.temperature !== '' && o.temperature !== null ? { temperature: Number(o.temperature) } : {}));
                 return { text: String((r && r.content) || ''), truncated: false };
             }
             o.signal.addEventListener('abort', () => c.stopGeneration && c.stopGeneration(), { once: true });
-            const text = await race(c.generateRaw({ prompt: messages.map((m) => ({ role: m.role, content: hideMacros(m.content) })), responseLength: o.maxTokens, trimNames: false }));
-            return { text: showMacros(String(text || '')), truncated: false };
+            const { marks, off } = attachImages(c, messages);
+            try {
+                const prompt = messages.map((m, i) => ({ role: m.role, content: hideMacros(m.content) + (marks[i] ? `\n${marks[i].mark}` : '') }));
+                const text = await race(c.generateRaw({ prompt, responseLength: o.maxTokens, trimNames: false }));
+                return { text: showMacros(String(text || '')), truncated: false };
+            } finally {
+                off();
+            }
         } catch (e) {
             if (e.aborted || o.signal.aborted) throw ABORTED();
+            if (e.retryable === false) throw e;
             const cause = e.cause ? `（${e.cause.message || e.cause}）` : '';
             throw fail(`${e.message || e}${cause}`, true);
         }
@@ -639,7 +697,11 @@ catch(x){clearTimeout(t);postMessage({t:'err',idle:c.signal.aborted,message:Stri
                     if (!r.text.trim()) throw fail('回复是空的', true);
                     return r;
                 } catch (e) {
-                    if (e.aborted || !e.retryable || k >= retries) throw e;
+                    if (e.aborted) throw e;
+                    if (!e.retryable || k >= retries) {
+                        if (messages.some((m) => m.images) && !/网络错误|没有收到新数据|发不了图片/.test(e.message)) e.message += '。这次带了附图，也可能是这个模型不支持看图';
+                        throw e;
+                    }
                     const wait = BACKOFF[Math.min(k, BACKOFF.length - 1)];
                     if (onRetry) onRetry(e.message, wait, k + 1);
                     for (let t = 0; t < wait * 4 && !signal.aborted; t++) await sleep(250);
@@ -710,7 +772,7 @@ catch(x){clearTimeout(t);postMessage({t:'err',idle:c.signal.aborted,message:Stri
 
     root.CardWorkshopST = {
         ctx, currentCharacter, listCharacters, indexOf, getCharacter, worldNames, loadWorld, saveWorld, openCharacter, printNow, changedOutside, writeBack, restoreBackup,
-        exportPng, saveAsNew, safeName, scanCharacter, importOne, regexAllowed,
+        shrinkImage, cardFace, exportPng, saveAsNew, safeName, scanCharacter, importOne, regexAllowed,
         chatTexts, writeToChat, helperTags, inHelperChat, currentPreset,
         apiChoices, callAI, fetchModels, importerSettings,
         saveProject, loadProject, deleteProject, listProjects,
