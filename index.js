@@ -54,6 +54,41 @@ async function loadChatManager() {
     return !!(window.STChatManager && window.STChatManager.close);
 }
 
+// 写卡工坊：点入口时才加载，只加载一次（同时点两下等的是同一次）
+let cardWorkshopLoading = null;
+async function openCardWorkshop() {
+    try {
+        if (!cardWorkshopLoading) {
+            cardWorkshopLoading = (async () => {
+                // 酒馆预设的解析和拼装用小说导入改写的那份
+                if (!window.NovelImporterCore) {
+                    await loadScript('novelImporter/proofread.js');
+                    await loadScript('novelImporter/core.js');
+                }
+                loadStyle('cardWorkshop/style.css');
+                await loadScript('cardWorkshop/core.js');
+                await loadScript('cardWorkshop/st.js');
+                await loadScript('cardWorkshop/ui.js');
+            })();
+        }
+        await cardWorkshopLoading;
+        await window.CardWorkshop.open();
+    } catch (e) {
+        // 这次没加载成：下次点入口重新来
+        if (!window.CardWorkshop) cardWorkshopLoading = null;
+        toastr.error(`写卡工坊打开失败：${e.message || '脚本没加载到'}`);
+        console.error('[NovelGen] 打开 cardWorkshop 失败:', e);
+    }
+}
+
+/** 输入框旁边魔法棒菜单里的入口 */
+function addCardWorkshopMenu() {
+    const menu = $('#extensionsMenu');
+    if (!menu.length || $('#cw-menu-entry').length) return;
+    menu.append('<div id="cw-menu-entry" class="list-group-item flex-container flexGap5 interactable" tabindex="0"><div class="fa-solid fa-pen-nib extensionsMenuExtensionButton"></div><span>写卡工坊</span></div>');
+    $('#cw-menu-entry').on('click', openCardWorkshop);
+}
+
 // ============================================
 // 设置 & UI
 // ============================================
@@ -121,6 +156,15 @@ function createUI() {
                     </div>
                     <div style="margin-top: 10px; font-size: 12px; opacity: 0.7; text-align: center;">
                         小说分层改写导入酒馆聊天，同时生成世界书、填写记忆表格
+                    </div>
+
+                    <div class="nag-btn-row" style="margin-top: 15px;">
+                        <button id="nag-btn-card-workshop" class="menu_button" style="background: linear-gradient(135deg, #16a085, #117a65); width: 100%;">
+                            ✍️ 写卡工坊
+                        </button>
+                    </div>
+                    <div style="margin-top: 10px; font-size: 12px; opacity: 0.7; text-align: center;">
+                        写卡、改卡、逆向旧卡，每次只发选中的条目
                     </div>
 
                     <div class="nag-btn-row" style="margin-top: 15px;">
@@ -228,6 +272,8 @@ function bindEvents() {
         }
     });
 
+    $('#nag-btn-card-workshop').on('click', openCardWorkshop);
+
     $('#stcm-nag-btn').on('click', async () => {
         try {
             if (!(await loadChatManager())) throw new Error('模块未就绪');
@@ -266,6 +312,7 @@ function bindEvents() {
 jQuery(async () => {
     loadSettings();
     createUI();
+    addCardWorkshopMenu();
     
     log('扩展路径: ' + extensionFolderPath, 'debug');
     
