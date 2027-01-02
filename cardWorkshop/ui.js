@@ -146,8 +146,9 @@
     /** 附图：缩略图点一下去掉。where 是 make（新建）或 ask（修改要求） */
     const imageBox = (where, list, hint) => {
         const thumbs = list.map((u, i) => `<button type="button" class="cw-thumb" data-act="dropImage" data-arg="${where}|${i}" aria-label="去掉第 ${i + 1} 张附图"><img src="${esc(u)}" alt="附图 ${i + 1}"><span aria-hidden="true">×</span></button>`);
-        const face = S.p.image || S.p.source.type === 'character' ? btn('用这张卡的卡面', 'faceImage', where, 'grow') : '';
-        return card(`<b>附图（${list.length} / ${MAX_IMAGES}）</b>${note(hint)}${thumbs.length ? `<div class="cw-chips">${thumbs.join('')}</div>` : ''}${row(btn('添加图片', 'addImage', where, 'grow', list.length < MAX_IMAGES ? '' : 'disabled') + face)}`);
+        const full = list.length < MAX_IMAGES ? '' : 'disabled';
+        const face = S.p.image || S.p.source.type === 'character' ? btn('用这张卡的卡面', 'faceImage', where, '', full) : '';
+        return card(`<b>附图（${list.length} / ${MAX_IMAGES}）</b>${note(hint)}${thumbs.length ? `<div class="cw-chips">${thumbs.join('')}</div>` : ''}${row(btn('从相册选', 'addImage', `${where}|album`, 'grow', full) + btn('从文件选', 'addImage', `${where}|file`, 'grow', full))}${face}`);
     };
     const ENTRY_TYPES = ['worldview', 'main', 'side', 'rule', 'status', 'other'];
     const TYPE_OPTS = ENTRY_TYPES.map((k) => [k, C.TYPES[k]]);
@@ -1451,15 +1452,25 @@
         const p = S.p;
         const list = where === 'make' ? S.ui.make.images : (p.askImages = p.askImages || []);
         const room = MAX_IMAGES - list.length;
-        for (const b of blobs.slice(0, room)) list.push(await ST.shrinkImage(b));
-        if (blobs.length > room) toast(`最多 ${MAX_IMAGES} 张，多的没加`, 'bad');
+        const bad = [];
+        for (const b of blobs.slice(0, room)) {
+            try {
+                list.push(await ST.shrinkImage(b));
+            } catch (e) {
+                bad.push(b.name || '卡面');
+            }
+        }
+        if (bad.length) toast(`${bad.join('、')} 打不开，换成 JPG、PNG 或 WebP 图片`, 'bad');
+        else if (blobs.length > room) toast(`最多 ${MAX_IMAGES} 张，多的没加`, 'bad');
         if (where === 'ask') save(p);
         if (S.p === p && S.screen === where) redraw();
     }
 
     const ACT = {
-        addImage: async (where) => {
-            const files = await pickFiles('image/*', true);
+        addImage: async (arg) => {
+            const [where, from] = arg.split('|');
+            // 手机上限定了图片就只开相册；不限定才会打开文件管理器
+            const files = await pickFiles(from === 'album' ? 'image/*' : '', true);
             if (files.length) await busy('处理图片…', () => addImages(where, files));
         },
         faceImage: (where) => busy('读取卡面…', async () => addImages(where, [await ST.cardFace(S.p)])),
